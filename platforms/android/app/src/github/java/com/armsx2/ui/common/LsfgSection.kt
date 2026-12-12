@@ -79,6 +79,7 @@ private enum class LsfgReason {
     NO_DLL,
     DLL_UNREADABLE,
     INIT_FAILED,
+    DEVICE_LOST,
     ;
 
     companion object {
@@ -95,6 +96,7 @@ private fun LsfgReason.message(): String = when (this) {
     LsfgReason.NO_DLL -> str("perf.lsfg.unavailable.noDll")
     LsfgReason.DLL_UNREADABLE -> str("perf.lsfg.unavailable.badDll")
     LsfgReason.INIT_FAILED -> str("perf.lsfg.unavailable.initFailed")
+    LsfgReason.DEVICE_LOST -> str("perf.lsfg.unavailable.deviceLost")
 }
 
 /** Where an imported Lossless.dll lives. Copied out of the SAF pick rather than referenced
@@ -264,6 +266,8 @@ fun LsfgSection(
             onDismiss = { showRequirements = false },
             onAccept = {
                 showRequirements = false
+                // Switching it back on is how the user asks to try again on a GPU it made fail.
+                NativeApp.lsfgRetry()
                 onChange(true, multiplier, path, performance, flowScale, targetRate, fp16)
                 // Straight into the picker when there is nothing to run against — the first
                 // thing the dialog just asked for is the file, so asking for it is the next
@@ -276,6 +280,17 @@ fun LsfgSection(
 
 @Composable
 private fun LsfgDllRow(path: String, error: String?, onPick: () -> Unit) {
+    // PS2 Mode: the DLL as an item; Cross picks it in PS2 Mode's own browser.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Action(
+                "lsfg:dll", str("perf.lsfg.dll.label"),
+                sub = error ?: if (path.isBlank()) str("perf.lsfg.dll.none") else str("perf.lsfg.dll.selected"),
+            ) { onPick() },
+        )
+        return
+    }
     Surface(
         onClick = onPick,
         modifier = Modifier
@@ -329,6 +344,14 @@ private fun LsfgDllRow(path: String, error: String?, onPick: () -> Unit) {
  */
 @Composable
 private fun LsfgRequirementsDialog(onDismiss: () -> Unit, onAccept: () -> Unit) {
+    // PS2 Mode asks in the console's dialog.
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) {
+        com.armsx2.ui.ps2.Ps2Confirm(
+            "lsfg.requirements", str("perf.lsfg.requirements.title"), str("perf.lsfg.requirements.body"),
+            str("perf.lsfg.requirements.accept"), str("action.cancel"), onAccept, onDismiss,
+        )
+        return
+    }
     GlassPanel(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
         Column(Modifier.padding(12.dp)) {
             Text(

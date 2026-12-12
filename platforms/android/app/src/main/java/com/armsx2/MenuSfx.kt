@@ -41,7 +41,7 @@ object MenuSfx {
      *  (case- and extension-insensitive); [defaultRes] is the bundled fallback clip. */
     enum class Event(val fileName: String, val defaultRes: Int, val altRes: Int = 0) {
         NAV("nav", R.raw.sfx_nav_a, R.raw.sfx_nav_b), // alternates two soft ticks as the highlight moves
-        SELECT("select", R.raw.sfx_click),       // confirm / launch a game: a short click, not the old chime
+        SELECT("select", R.raw.sfx_click),       // confirm / launch a game: a short click
         SUBMENU("submenu", R.raw.sfx_submenu),   // open a settings menu / sub-screen
         MENU_OPEN("menu", R.raw.sfx_menu),       // open the in-game pause menu
         BACK("back", R.raw.sfx_back),
@@ -117,7 +117,7 @@ object MenuSfx {
      * Returns how many clips were imported.
      */
     fun importFromTree(context: Context, treeUri: Uri): Int {
-        val tree = DocumentFile.fromTreeUri(context, treeUri) ?: return 0
+        val tree = com.armsx2.ui.common.treeDocument(context, treeUri) ?: return 0
         var copied = 0
         val dir = sfxDir(context)
         tree.listFiles().forEach { doc ->
@@ -150,6 +150,8 @@ object MenuSfx {
      *  callback. Throttled per event so a fast slider drag ticks rather than buzzes. */
     fun play(event: Event) {
         if (!enabled.value) return
+        // PS2 Mode's screens, and the app's own while PS2 Mode is up, sound as the BIOS's menus do.
+        if (com.armsx2.ui.ps2.Ps2Mode.active.value) { com.armsx2.ui.ps2.Ps2Sounds.playFor(event); return }
         val p = pool ?: return
         val now = SystemClock.uptimeMillis()
         // NAV and SLIDER fire on every highlight move / value step — a longer floor keeps a fast

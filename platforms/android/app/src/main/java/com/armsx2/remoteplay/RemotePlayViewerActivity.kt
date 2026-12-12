@@ -62,6 +62,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.armsx2.i18n.I18n
 import com.armsx2.i18n.str
+import com.armsx2.ui.common.detachedFromParent
 import com.armsx2.ui.touch.RemotePlayTouchControls
 import com.armsx2.ui.touch.clearRemotePlayPadSink
 import com.armsx2.ui.touch.setRemotePlayPadSink
@@ -102,21 +103,17 @@ private const val EXIT_SHOWN_MS = 4_000L
 private const val TOUCH_HIDE_MS = 15_000L
 
 /**
- * Stick and trigger movement goes to the host at most this often (125 times a second); a button
- * press or release goes at once. Input reaches the app the moment the controller reports it, which
- * for some built-in controllers is hundreds of times a second while a stick moves, and every
- * packet sent takes its turn on the Wi-Fi channel the video needs.
+ * Minimum spacing between stick and trigger updates sent to the host (125 per second); button
+ * presses and releases go at once. Some built-in controllers report hundreds of times a second
+ * while a stick moves, and every packet competes with the video for the Wi-Fi channel.
  */
 private const val ANALOG_SEND_MS = 8L
 
-/** How a viewer reaches its host. */
 internal sealed interface ViewerMode {
     data class Wifi(val host: String, val port: Int) : ViewerMode
 
-    /** From a pasted invite; [offer] is the decoded invite. */
     data class Invite(val offer: JSONObject) : ViewerMode
 
-    /** From a six-character code through the lobby service. */
     data class Lobby(val code: String) : ViewerMode
 }
 
@@ -133,7 +130,6 @@ class RemotePlayViewerActivity : ComponentActivity() {
         private const val EXTRA_OFFER = "offer"
         private const val EXTRA_LOBBY = "lobby"
 
-        /** Join a host on this Wi-Fi. */
         fun start(context: Context, host: String, port: Int, name: String) {
             launch(
                 context,
@@ -144,12 +140,11 @@ class RemotePlayViewerActivity : ComponentActivity() {
             )
         }
 
-        /** Join from a pasted invite. [offer] is the decoded invite (RemotePlayProtocol.decodeCode). */
         fun startWithInvite(context: Context, offer: JSONObject) {
             launch(context, Intent(context, RemotePlayViewerActivity::class.java).putExtra(EXTRA_OFFER, offer.toString()))
         }
 
-        /** Join with a six-character code, already normalized (RemotePlayLobby.normalize). */
+        /** [code] must already be normalized (RemotePlayLobby.normalize). */
         fun startWithLobby(context: Context, code: String) {
             launch(context, Intent(context, RemotePlayViewerActivity::class.java).putExtra(EXTRA_LOBBY, code))
         }
@@ -168,7 +163,6 @@ class RemotePlayViewerActivity : ComponentActivity() {
     private var session: ViewerSession? = null
     private val main = Handler(Looper.getMainLooper())
 
-    // Shown over the black screen until the first frame arrives.
     private val status = mutableStateOf("")
     private val playing = mutableStateOf(false)
     private val hintVisible = mutableStateOf(false)
@@ -201,7 +195,6 @@ class RemotePlayViewerActivity : ComponentActivity() {
 
     private val input = ViewerInput { pad -> session?.sendPad(pad) }
 
-    // The on-screen controls' presses, merged into player 2's pad.
     private val touchPad = TouchPadState { pad -> input.setTouch(pad) }
     private val padSink: (Int, Int, Boolean) -> Unit = { keycode, value, pressed -> touchPad.onKey(keycode, value, pressed) }
 
@@ -326,115 +319,122 @@ class RemotePlayViewerActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(Color.Black)
-                        .pointerInput(Unit) {
-                            // Watches every touch after the controls and the exit area have had it,
-                            // and takes none. A tap nobody claimed brings the touch controls up.
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    fingersDown = event.changes.count { it.pressed }
-                                    val downs = event.changes.filter { it.changedToDownIgnoreConsumed() }
-                                    if (downs.isNotEmpty()) onScreenTouched(unclaimed = downs.any { !it.isConsumed })
+                // As the rest of the app: laid out the way ARMSX2's language reads.
+                com.armsx2.ui.theme.Armsx2LayoutDirection {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                            .pointerInput(Unit) {
+                                // Watches every touch after the controls and the exit area have had it,
+                                // and takes none. A tap nobody claimed brings the touch controls up.
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        fingersDown = event.changes.count { it.pressed }
+                                        val downs = event.changes.filter { it.changedToDownIgnoreConsumed() }
+                                        if (downs.isNotEmpty()) onScreenTouched(unclaimed = downs.any { !it.isConsumed })
+                                    }
                                 }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val aspect = videoAspect.value
+                        videoView.value?.let { view ->
+                            // A view of its own when the renderer takes over from the plain one.
+                            key(view) {
+                                AndroidView(
+                                    factory = { view.detachedFromParent() },
+                                    modifier = if (aspect != null) Modifier.aspectRatio(aspect) else Modifier.fillMaxSize(),
+                                )
                             }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val aspect = videoAspect.value
-                    videoView.value?.let { view ->
-                        // A view of its own when the renderer takes over from the plain one.
-                        key(view) {
-                            AndroidView(
-                                factory = { view },
-                                modifier = if (aspect != null) Modifier.aspectRatio(aspect) else Modifier.fillMaxSize(),
+                        }
+
+                        if (!playing.value) {
+                            if (inviteMode.value && !connected.value) {
+                                ReplyPanel()
+                            } else if (status.value.isNotEmpty()) {
+                                Text(
+                                    status.value,
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(24.dp),
+                                )
+                            }
+                        }
+
+                        if (playing.value && touchShown.value && !leaveAsked.value) {
+                            // A controller, not text: never mirrored, as the in-game controls (WindowImpl).
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
+                        ) {
+                            RemotePlayTouchControls()
+                        }
+                        }
+
+                        // Tap to reveal. Above the touch controls, so it is never a button.
+                        if (exitMode == RevealMode.TAP && !leaveAsked.value) {
+                            ExitArea()
+                        }
+
+                        if (exitShown.value && !leaveAsked.value) {
+                            ExitButton()
+                        }
+
+                        if (statsOn && playing.value && statsLine.value.isNotEmpty() && !leaveAsked.value) {
+                            Text(
+                                if (hostLine.value.isEmpty()) statsLine.value else statsLine.value + "\n" + hostLine.value,
+                                color = Color.White.copy(alpha = 0.85f),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(8.dp)
+                                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
-                    }
 
-                    if (!playing.value) {
-                        if (inviteMode.value && !connected.value) {
-                            ReplyPanel()
-                        } else if (status.value.isNotEmpty()) {
+                        if (playing.value && hintVisible.value && !leaveAsked.value && !touchShown.value) {
+                            val hint = buildList {
+                                add(str("remoteplay.viewer.hint"))
+                                if (exitMode == RevealMode.TAP) add(str("remoteplay.viewer.hintExit"))
+                                if (touchMode == RevealMode.TAP) {
+                                    add(str(if (exitMode == RevealMode.TAP) "remoteplay.viewer.hintTouchElsewhere" else "remoteplay.viewer.hintTouch"))
+                                }
+                            }.joinToString(" ")
                             Text(
-                                status.value,
+                                hint,
                                 color = Color.White,
                                 textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(24.dp),
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(16.dp)
+                                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
                             )
                         }
-                    }
 
-                    if (playing.value && touchShown.value && !leaveAsked.value) {
-                        RemotePlayTouchControls()
-                    }
+                        val notice = when {
+                            interrupted.value -> str("remoteplay.viewer.interrupted")
+                            hostPaused.value -> str("remoteplay.viewer.hostPaused")
+                            else -> null
+                        }
+                        if (playing.value && notice != null && !leaveAsked.value) {
+                            Text(
+                                notice,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(24.dp)
+                                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                            )
+                        }
 
-                    // Tap to reveal: the top middle of the screen is the exit button's, and only a
-                    // tap there brings it up. Above the touch controls, so it is never a button.
-                    if (exitMode == RevealMode.TAP && !leaveAsked.value) {
-                        ExitArea()
-                    }
-
-                    if (exitShown.value && !leaveAsked.value) {
-                        ExitButton()
-                    }
-
-                    if (statsOn && playing.value && statsLine.value.isNotEmpty() && !leaveAsked.value) {
-                        Text(
-                            if (hostLine.value.isEmpty()) statsLine.value else statsLine.value + "\n" + hostLine.value,
-                            color = Color.White.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(8.dp)
-                                .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-
-                    if (playing.value && hintVisible.value && !leaveAsked.value && !touchShown.value) {
-                        val hint = buildList {
-                            add(str("remoteplay.viewer.hint"))
-                            if (exitMode == RevealMode.TAP) add(str("remoteplay.viewer.hintExit"))
-                            if (touchMode == RevealMode.TAP) {
-                                add(str(if (exitMode == RevealMode.TAP) "remoteplay.viewer.hintTouchElsewhere" else "remoteplay.viewer.hintTouch"))
-                            }
-                        }.joinToString(" ")
-                        Text(
-                            hint,
-                            color = Color.White,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(16.dp)
-                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                        )
-                    }
-
-                    val notice = when {
-                        interrupted.value -> str("remoteplay.viewer.interrupted")
-                        hostPaused.value -> str("remoteplay.viewer.hostPaused")
-                        else -> null
-                    }
-                    if (playing.value && notice != null && !leaveAsked.value) {
-                        Text(
-                            notice,
-                            color = Color.White,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .padding(24.dp)
-                                .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                        )
-                    }
-
-                    if (leaveAsked.value) {
-                        LeavePrompt()
+                        if (leaveAsked.value) {
+                            LeavePrompt()
+                        }
                     }
                 }
             }
@@ -525,12 +525,12 @@ class RemotePlayViewerActivity : ComponentActivity() {
     }
 
     /**
-     * The stream runs at 60 fps, so while it plays the screen does too, as Moonlight does: each
+     * The stream runs at 60 fps, so the screen does too while it plays, as Moonlight does: each
      * frame then stays up for exactly one refresh. On a 90 or 120 Hz screen, frames shown as they
-     * arrive stay up for one refresh or two (or three), which reads as stutter, and evening that
-     * out by holding frames back cost both delay and frames (test 12 and 13: 45 to 48 fps on a 120
-     * Hz screen). Takes the screen's own 60 Hz mode at its current resolution; a screen without
-     * one stays as it is. Leaving this screen gives the rest of the app its usual rate back.
+     * arrive stay up for one refresh or two (or three), which reads as stutter, and holding frames
+     * back to even that out costs delay and dropped frames. Takes the screen's own 60 Hz mode at its
+     * current resolution; a screen without one stays as it is. Leaving this screen gives the rest of
+     * the app its usual rate back.
      */
     private fun preferSixtyHz() {
         val screen = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) this.display else null)
@@ -574,7 +574,6 @@ class RemotePlayViewerActivity : ComponentActivity() {
         main.postDelayed(hideExit, EXIT_SHOWN_MS)
     }
 
-    // Tap to reveal: the controls go away again after a while untouched.
     private fun touchActivity() {
         main.removeCallbacks(hideTouch)
         if (touchMode == RevealMode.TAP) main.postDelayed(hideTouch, TOUCH_HIDE_MS)
@@ -916,10 +915,10 @@ internal class ViewerInput(private val send: (RemotePlayProtocol.PadState) -> Un
     }
 }
 
-/** The viewer's connection: signaling, the peer, audio playback and the pad. Main thread. */
 private val RemotePlaySerialShape = Regex("[A-Za-z0-9][A-Za-z0-9._-]{2,23}")
 private val RemotePlayPartyShape = Regex("[A-Za-z0-9-]{2,64}")
 
+/** The viewer's connection: signaling, the peer, audio playback and the pad. Main thread. */
 internal class ViewerSession(
     private val context: Context,
     private val mode: ViewerMode,
@@ -984,9 +983,8 @@ internal class ViewerSession(
     // The pad goes out on every change and also every 10 ms, which fixes a lost packet within
     // one beat, tells the host the viewer is still there, and keeps this device's Wi-Fi radio
     // from dozing between frames: a dozing radio has the router hold the stream's packets and
-    // hand them over in a clump when it wakes (the round trip flipped between 8 and 83 ms in test
-    // 19 on a strong link, with 70 to 100 ms gaps between frames). About 80 kbit/s; the host
-    // ignores a pad state that has not changed.
+    // hand them over in a clump when it wakes. About 80 kbit/s; the host ignores a pad state
+    // that has not changed.
     private val heartbeat = object : Runnable {
         override fun run() {
             if (ended) return
@@ -999,6 +997,7 @@ internal class ViewerSession(
 
     private val connectTimeout = Runnable {
         if (connectedOnce) return@Runnable
+        rpLog("viewer: gave up waiting for the connection")
         end(
             I18n.get(
                 when (mode) {
@@ -1180,10 +1179,13 @@ internal class ViewerSession(
         }
     }
 
-    /** Answers the host's offer; the answer goes out once complete, candidates included. */
     // This goes on the player's own Discord profile, so only a plain name and a serial-shaped serial
     // are taken from the host. The cover comes from this device's own cover source, never a link.
     private fun takeOffer(offer: JSONObject) {
+        // What the host can be reached by, and how long its offer waited for this friend.
+        val at = offer.optLong("at")
+        val waited = if (at > 0L) " (made ${(System.currentTimeMillis() - at) / 1000} s ago)" else ""
+        rpLog("viewer got the offer: ${candidateKinds(offer.optString("sdp"))}$waited")
         val game = offer.optString("game").filterNot { it.isISOControl() }.trim().take(80)
         val serial = offer.optString("serial").takeIf { RemotePlaySerialShape.matches(it) }.orEmpty()
         val party = offer.optString("party").takeIf { RemotePlayPartyShape.matches(it) }
@@ -1191,6 +1193,7 @@ internal class ViewerSession(
         hostParty = com.armsx2.DiscordPresence.RemotePlayParty(party, game.ifBlank { "Remote play" }, serial)
     }
 
+    /** Answers the host's offer; the answer goes out once complete, candidates included. */
     private fun answer(offer: String) {
         if (peer != null || ended) return
         val created = RemotePlayRtc.createFactory(context, output).also { rtc = it }
@@ -1205,6 +1208,7 @@ internal class ViewerSession(
 
         val wait = GatherWait(main, 4_000) {
             val description = peer?.localDescription ?: return@GatherWait
+            rpLog("viewer answer: ${candidateKinds(description.description)}")
             link?.send(
                 RemotePlayRtc.sdpMessage("answer", description)
                     .put("v", RemotePlayProtocol.VERSION)
@@ -1295,6 +1299,7 @@ internal class ViewerSession(
 
     private fun onConnectionState(state: PeerConnection.PeerConnectionState) {
         if (ended) return
+        if (!connectedOnce || state != PeerConnection.PeerConnectionState.CONNECTED) rpLog("viewer connection: $state")
         when (state) {
             PeerConnection.PeerConnectionState.CONNECTED -> {
                 onInterrupted(false)

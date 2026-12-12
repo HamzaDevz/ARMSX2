@@ -88,8 +88,9 @@ alignas(16) static const u32 s_cop2DestMasks[16][4] = {
 // tiny compile-time cache keeps them resident in q16..q20 and the op bodies
 // compute 3-operand NEON straight from the cache registers.
 //
-// Register choice: q16-q24 have no fixed user in EE-block emission context
-// (q0-q7 = allocator temp/FPR first-fit + vtlb data + mVU macro window,
+// Register choice: q16-q20 and q23-q24 have no fixed user in EE-block
+// emission context (q21/q22 = the COP2 flag run, cop2FlagRunClose;
+// q0-q7 = allocator temp/FPR first-fit + vtlb data + mVU macro window,
 // q8/q9 = pinned FPU clamp constants, q10-q15 = allocator GPR-quad/FPR homes,
 // q25/q26 = SL-13 clamp-constant broadcasts (cop2EnsureClampConsts below),
 // q27/q28 = VOPMULA/VCLIP + flag-body scratch, q29-q31 = per-op scratch).
@@ -148,6 +149,7 @@ void cop2VfCacheReset()
 		s.lastUse = 0;
 	}
 	s_cop2VfCache.tick = 0;
+	s_cop2VfCache.flagRunOpen = false;
 }
 
 Cop2VfCacheState cop2VfCacheGetState()
@@ -437,11 +439,6 @@ static void cop2ApplyDestMaskACC(const a64::VRegister& result)
 	cop2ApplyDestMaskACCExplicit(result, _XYZW_cop2);
 }
 
-// NOTE: MAC/status flag updates are deferred — VU0.macflag/statusflag are not
-// updated here. Most games don't read COP2 flags. When flag support is needed,
-// emit a C call to update flags per-instruction. The interpreter fallback ops
-// (DIV, CLIP, etc.) still update flags correctly.
-
 // COP2 accesses VU0 memory, not cpuRegs GPRs — no EE register flush needed.
 
 // ========================================================================
@@ -500,6 +497,13 @@ void cop2RecWritePackConstants()
 		st.minFloat[i] = s_cop2MaxFloat[i] | 0x80000000u;
 	memcpy(st.destMasks, s_cop2DestMasks, sizeof(st.destMasks));
 	memcpy(st.clipWeights, s_cop2ClipWeights, sizeof(st.clipWeights));
+	// cop2FlagRunClose: halfwords 0-3 test the MAC copy's Z, S, U and O
+	// nibbles into STATUS bits 0-3 (current), halfwords 4-7 the sticky copy's
+	// into bits 6-9 (ZS, SS, US, OS).
+	static constexpr u16 kNibbleMask[8] = {0x000F, 0x00F0, 0x0F00, 0xF000, 0x000F, 0x00F0, 0x0F00, 0xF000};
+	static constexpr u16 kNibbleWeights[8] = {0x001, 0x002, 0x004, 0x008, 0x040, 0x080, 0x100, 0x200};
+	memcpy(st.flagNibbleMask, kNibbleMask, sizeof(st.flagNibbleMask));
+	memcpy(st.flagNibbleWeights, kNibbleWeights, sizeof(st.flagNibbleWeights));
 	st.denormStatusFlag = 0;
 }
 
@@ -602,6 +606,24 @@ static void cop2ClampOperandInto(const a64::VRegister& dst, const a64::VRegister
 	cop2EnsureClampConsts();
 	armAsm->Smin(dst.V4S(), src.V4S(), a64::v25.V4S());
 	armAsm->Umin(dst.V4S(), dst.V4S(), a64::v26.V4S());
+}
+
+// From vuClampMode 2 up, bound both multiplicands of every product, as microVU's
+// mVUclamp3 does. Zero times an exponent-255 word is zero on the VU but NaN on
+// the host. Adder operands stay unbounded (see recCOP2_VSUB), and unlike
+// microVU's mode 2 the bound keeps the sign.
+static bool cop2ClampProducts()
+{
+	return CHECK_VU_EXTRA_OVERFLOW(0);
+}
+
+// `src` bounded into `dst` when cop2ClampProducts() asks for it, else `src`.
+static a64::VRegister cop2ProductOperand(const a64::VRegister& dst, const a64::VRegister& src)
+{
+	if (!cop2ClampProducts())
+		return src;
+	cop2ClampOperandInto(dst, src);
+	return dst;
 }
 
 static void cop2ClampResult()
@@ -917,31 +939,38 @@ static void cop2EmitIntegerMin(const a64::VRegister& a, const a64::VRegister& b)
 }
 
 // ========================================================================
-//  MAC/Status flag update infrastructure
+//  MAC/Status flags
 // ========================================================================
-// Implements mVUupdateFlags + mVUallocSFLAGc/d semantics.
-// The status flag is stored in a "denormalized" format during macro mode:
+// VU0.VI[REG_STATUS_FLAG] holds the normalized status word:
+//   bit 0 Z, 1 S, 2 U, 3 O, 4 I, 5 D (current)
+//   bit 6 ZS, 7 SS, 8 US, 9 OS, 10 IS, 11 DS (sticky)
+// VU0.VI[REG_MAC_FLAG] the last FMAC's per-lane bits: Z at 0-3, S at 4-7, U at
+// 8-11, O at 12-15, lane x in the top bit of each nibble.
+//
+// An FMAC clears the current Z/S/U/O, sets them from its MAC, ORs its MAC into
+// the sticky ZS/SS/US/OS and leaves I, D and their stickies alone (x86
+// mVUupdateFlags' 0xfffc00ff clear on the denormalized word). So after a run
+// of FMACs, STATUS is a function of STATUS before the run, the last FMAC's MAC
+// and the OR of every FMAC's MAC. The recompiler keeps the last two in
+// registers for the length of the run and writes MAC and STATUS when the run
+// closes (cop2FlagRunClose). Exact at every point that can see them, in every
+// configuration; with the flag hack on its liveness still decides which FMACs
+// take part at all.
+//
+// The divide-unit ops write current and sticky I/D through the denormalized
+// word in _cpuRegistersPack.cop2Rec.denormStatusFlag:
 //   Bits 0-3:   Zero sticky per lane (ZS)
 //   Bits 4-7:   Sign sticky per lane (SS)
 //   Bits 8-11:  Zero current per lane (Z)
 //   Bits 12-15: Sign current per lane (S)
-//   Bits 16+:   D/I/O/U flags (from divide ops)
-//
-// The "normalized" format in VU0.VI[REG_STATUS_FLAG] has:
-//   Bit 0: Z (any current zero), Bit 1: S (any current sign)
-//   Bit 6: ZS (any sticky zero), Bit 7: SS (any sticky sign)
-//   Bits 2-5,8+: D/I/O/U flags
-
-// Runtime storage for the denormalized status flag during macro ops is
-// _cpuRegistersPack.cop2Rec.denormStatusFlag — in the pack so the emitters
-// reach it with a single [RSTATE, #imm] access. Plain shared slot (not
-// thread_local): COP2/VU0 macro mode runs only on the EE thread (VU0 is
-// lockstep with the EE; MTVU offloads VU1 only), so one instance is correct.
+//   Bits 16+:   D/I/O/U flags
+// Plain shared slot (not thread_local): COP2/VU0 macro mode runs only on the EE
+// thread (VU0 is lockstep with the EE; MTVU offloads VU1 only).
 
 // Status-flag liveness for the hand-rolled COP2 macro path (bc3729c93). With
-// vuFlagHack on, the per-op status RMW (cop2EmitFlagUpdate's denorm-scratch
-// update) is emitted only when the status output is actually consumed by a
-// later CFC2; with the hack off, or when analysis info is missing, always.
+// vuFlagHack on, an FMAC takes part in the flag run only when the pass found a
+// later reader of its status or MAC; with the hack off, or when analysis info
+// is missing, always.
 static bool cop2StatusFlagLive()
 {
 	// CHECK_VU_FLAGHACK (microVU_Misc-arm64.h) expands to this; inlined here to
@@ -949,37 +978,10 @@ static bool cop2StatusFlagLive()
 	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_STATUS_FLAG);
 }
 
-// EP-4 lazy-normalization chain gates, mirroring x86 setupMacroOp/endMacroOp
-// (microVU_Macro.inl): with vuFlagHack on, COP2FlagHackPass marks the FIRST
-// status-writing op of each chain EEINST_COP2_DENORMALIZE_STATUS_FLAG and the
-// LAST status write before a consumer (CFC2/CTC2 of STATUS, CTC2 of FBRST,
-// VCALLMS, SB/SH/SW, block end — CommitStatusFlag covers all of these)
-// EEINST_COP2_NORMALIZE_STATUS_FLAG. Between the two marks the denormalized
-// value persists in cop2Rec.denormStatusFlag — the memory-slot equivalent of
-// x86's gprF0 persistence — and VU0.VI[REG_STATUS_FLAG] is STALE. With the
-// hack off (or no analysis info) both gates are always-true, which degrades to
-// the per-op denormalize/normalize lockstep.
-static bool cop2StatusDenormAtSetup()
-{
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG);
-}
-
-static bool cop2StatusNormAtEnd()
-{
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_NORMALIZE_STATUS_FLAG);
-}
-
 // Compile-time forwarding token: true when the emitted code just stored the
 // current denormalized status value AND that value is still live in RWSCRATCH
-// (w8), so the next reader may skip its Ldr of cop2Rec.denormStatusFlag. The
-// window it asserts is deliberately tight — set only by the two status-RMW
-// sites (cop2EmitFlagUpdate and cop2EmitSyncFDiv), consumed only by
-// cop2EmitNormalizeStatusFlag in the SAME op (endMacroOp for FMACs; inline
-// and adjacent for the DIV family). Between flag-RMW and endMacroOp, op
-// bodies emit only the dest-mask apply (NEON + RSCRATCHADDR/x17, incl. the
-// VF-cache claim/eviction stores), which never touches w8. Anything wider
-// (e.g. denormalize -> flag-RMW across the whole FMAC body) must not use this
-// token without re-auditing every intervening emitter for w8 use.
+// (w8), so the normalize that follows in the same divide-unit op may skip its
+// Ldr of cop2Rec.denormStatusFlag. Set only by cop2EmitSyncFDiv.
 static bool s_cop2DenormInScratch = false;
 
 // Emit code to denormalize status flag from VU0.VI[REG_STATUS_FLAG]
@@ -1018,31 +1020,19 @@ static void cop2EmitDenormalizeStatusFlag()
 // scratch back to VU0.VI[REG_STATUS_FLAG] — a full port of x86
 // mVUallocSFLAGc, and a FULL REPLACE of VI: every normalized field derives
 // from the denormalized value. Current Z/S come from denorm bits 8-15, sticky
-// ZS/SS from denorm bits 0-7 (which the per-op RMWs accumulate into), and the
-// whole D/I/O/U block (norm bits 2-5 current + 8-11 sticky) rides denorm bits
-// 16+ shifted down by 14. Nothing is read from VI: under EP-4 lazy
-// normalization the denorm scratch is the authoritative status between the
-// chain's denormalize and this normalize, and VI is stale — an RMW against it
-// (the pre-EP-4 shape) would resurrect values older than the chain, and would
-// lose an intermediate live op's sticky contribution (pinned by
-// EeVu0Cop2MacroLazyStatus.ChainStickyAccumulatesAcrossLiveOps).
+// ZS/SS from denorm bits 0-7, and the whole D/I/O/U block (norm bits 2-5
+// current + 8-11 sticky) rides denorm bits 16+ shifted down by 14.
 //
-// Interp-divergence note (EP-4): denorm bits 18-19 (current I/D) survive the
-// FMAC RMW's 0xfffc00ff clear, so a DIV-unit result stays visible in the
-// CURRENT field across later FMACs — matching x86, diverging from the
-// interpreter's SYNCMSFLAGS (which preserves only 0xFC0, clearing current
-// D/I/O/U on every macro FMAC). x86 JIT is the flag oracle per the standing
-// rule; pinned by EeVu0Cop2MacroLazyStatus.DivCurrentDIBitsSurviveFmac.
-// Current U/O (denorm bits 16-17) ARE cleared by every FMAC RMW, so they
-// normalize back to 0 exactly as the interpreter's 0xFC0 preserve implies. A
-// multiply at vuClampMode 4 then puts U back (cop2EmitMulExactZero), and every
-// MUL, ADD and SUB puts O back beside it; U for an add, whose console value
-// keeps the mantissa bits the host flushes, is still never computed.
+// Interp-divergence note: denorm bits 18-19 (current I/D) survive the FMAC
+// clear, so a DIV-unit result stays visible in the CURRENT field across later
+// FMACs — matching x86, diverging from the interpreter's SYNCMSFLAGS (which
+// preserves only 0xFC0, clearing current D/I/O/U on every macro FMAC). x86 JIT
+// is the flag oracle per the standing rule; pinned by
+// EeVu0Cop2MacroLazyStatus.DivCurrentDIBitsSurviveFmac.
 static void cop2EmitNormalizeStatusFlag()
 {
-	// Load denormalized flag — unless the flag-update RMW just stored it and
-	// the value still sits in RWSCRATCH (s_cop2DenormInScratch). Skipping the
-	// reload removes a back-to-back str->ldr of the same address.
+	// Load denormalized flag — unless the RMW just stored it and the value
+	// still sits in RWSCRATCH (s_cop2DenormInScratch).
 	if (!s_cop2DenormInScratch)
 		armAsm->Ldr(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
 	s_cop2DenormInScratch = false;
@@ -1080,147 +1070,149 @@ static void cop2EmitNormalizeStatusFlag()
 // MAC-flag liveness, same contract as cop2StatusFlagLive(): with vuFlagHack on,
 // COP2FlagHackPass marks only the MAC writes a later CFC2 can observe — the
 // last write before a CFC2 of REG_MAC_FLAG, and the last write in the block
-// (CommitAllFlags). Unlike status, MAC is a plain overwrite (no sticky bits),
-// so skipping an intermediate write is exact: only the surviving write's value
-// is architecturally observable.
+// (CommitAllFlags).
 static bool cop2MacFlagLive()
 {
 	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_MAC_FLAG);
 }
 
-// Emit code to update MAC and status flags from the result in RQSCRATCH.
-// Implements mVUupdateFlags behavior, under the same per-flag liveness gates
-// the mVU-reuse path applies in mVUmacroSetupCOP2State (x86: setupMacroOp,
-// microVU_Macro.inl): with vuFlagHack on, a write with neither MAC nor status
-// consumed emits nothing at all. The status half feeds the
-// cop2Rec.denormStatusFlag scratch, whose live/dead protocol is documented at
-// endMacroOp_arm64 — a dead op may skip the scratch RMW because the next live
-// op re-seeds the scratch from VU0.VI[REG_STATUS_FLAG].
-// xyzw = dest field mask (which lanes were written); `result` is the register
-// holding the op's result (RQSCRATCH, or a VF-cache slot from cop2ResultReg).
-// Either way it is only READ here.
+// ------------------------------------------------------------------------
+//  The flag run
+// ------------------------------------------------------------------------
+// q22 holds the last FMAC's MAC as four weighted lanes (their sum is the MAC
+// value), q21 the OR of every FMAC's lanes since the run opened. Lanes of one
+// FMAC carry disjoint bits, so a sum over lanes is an OR, and so is the sum
+// over q21's.
+
+static const a64::VRegister s_flagRunAll = a64::VRegister(NEON_RESERVED_COP2_FLAGRUN_ALL, 128);
+static const a64::VRegister s_flagRunLast = a64::VRegister(NEON_RESERVED_COP2_FLAGRUN_LAST, 128);
+
+// Write the run to VU0 and close it:
+//   MAC    = sum(q22)
+//   STATUS = STATUS & ~0xF00F (current Z/S/U/O; bits 12-15 are never set)
+//          | nibble-any(MAC) at bits 0-3 | nibble-any(sum(q21)) at bits 6-9
+// The nibble tests run on eight halfwords at once: four copies of MAC, four
+// of the sticky OR, CMTST against each nibble, AND with the STATUS bit each
+// one sets, ADDV. 16 instructions; q21 and q22 are the only registers.
+void cop2FlagRunClose()
+{
+	if (!s_cop2VfCache.flagRunOpen)
+		return;
+	s_cop2VfCache.flagRunOpen = false;
+
+	const a64::VRegister all = s_flagRunAll;
+	const a64::VRegister last = s_flagRunLast;
+	const a64::VRegister allS(all.GetCode(), 32), lastS(last.GetCode(), 32);
+	const a64::VRegister allH(all.GetCode(), 16), lastH(last.GetCode(), 16);
+
+	armAsm->Addv(lastS, last.V4S()); // MAC
+	armAsm->Addv(allS, all.V4S());   // OR of every MAC of the run
+	armAsm->Str(lastS, armVU0Mem(&VU0.VI[REG_MAC_FLAG]));
+	armAsm->Dup(last.V4H(), last.V8H(), 0);
+	armAsm->Dup(all.V4H(), all.V8H(), 0);
+	armAsm->Mov(last.V2D(), 1, all.V2D(), 0); // [MAC x4, sticky OR x4]
+	armAsm->Ldr(all, armCpuRegMem(&_cpuRegistersPack.cop2Rec.flagNibbleMask));
+	armAsm->Cmtst(last.V8H(), last.V8H(), all.V8H());
+	armAsm->Ldr(all, armCpuRegMem(&_cpuRegistersPack.cop2Rec.flagNibbleWeights));
+	armAsm->And(last.V16B(), last.V16B(), all.V16B());
+	armAsm->Addv(lastH, last.V8H());
+	armAsm->Ldr(allH, armVU0Mem(&VU0.VI[REG_STATUS_FLAG]));
+	armAsm->Bic(all.V4H(), 0x0F, 0);
+	armAsm->Bic(all.V4H(), 0xF0, 8);
+	armAsm->Orr(all.V8B(), all.V8B(), last.V8B());
+	armAsm->Str(allS, armVU0Mem(&VU0.VI[REG_STATUS_FLAG]));
+}
+
+// Instructions that read or write MAC or STATUS other than through the run, or
+// that may start a VU0 program (which loads them): the run is written before
+// them. The rest of the seams (every C call, every exit) close it through
+// iFlushCall and the VU0 sync seam.
+bool cop2FlagRunClosesBefore(u32 code)
+{
+	switch (code >> 26)
+	{
+		case 050: // SB
+		case 051: // SH
+		case 052: // SWL
+		case 053: // SW
+		case 054: // SDL
+		case 055: // SDR
+		case 056: // SWR
+		case 077: // SD
+			// A store to D0_CHCR or a VIF0 register can start VU0 through
+			// VIF0, and vu0ExecMicro runs it at once. COP2MicroFinishPass
+			// treats the same stores as VU0 starters.
+			return true;
+		case 022:
+			break;
+		default:
+			return false;
+	}
+
+	const u32 rs = (code >> 21) & 0x1F;
+	const u32 rd = (code >> 11) & 0x1F;
+	if (rs == 002 || rs == 006) // CFC2, CTC2
+		return rd == REG_STATUS_FLAG || rd == REG_MAC_FLAG || rd == REG_FBRST || rd == REG_CMSAR1;
+	if (!(rs & 0x10))
+		return false;
+	if ((code & 0x3E) == 0x38) // VCALLMS, VCALLMSR
+		return true;
+	// VDIV, VSQRT, VRSQRT (not VWAITQ): their own STATUS update.
+	return (code & 0x3C) == 0x3C && ((code >> 6) & 0x1F) == 14 && (code & 3) != 3;
+}
+
+u32 cop2FlagRunLiveNeonMask()
+{
+	return s_cop2VfCache.flagRunOpen ?
+		((1u << NEON_RESERVED_COP2_FLAGRUN_ALL) | (1u << NEON_RESERVED_COP2_FLAGRUN_LAST)) : 0u;
+}
+
+// An FMAC's flag work: its MAC lanes into q22 (the packing the per-op update
+// used to do, minus the horizontal add) and into q21's OR. Nothing is written
+// to VU0 here; see cop2FlagRunClose.
+//
+// An empty dest mask is NOT a silent op. Every lane takes VU_MACx_CLEAR, so
+// MAC reads back 0 and the STATUS cause nibble empties while the stickies
+// stand — console case VUSTICKY_EMPTY_DEST_MASK_SILENT, which the interpreter
+// and x86 match: its lanes are all zero.
+//
+// The weight vector carries the PS2 MAC bit order (bit0=W, bit3=X — the
+// reverse of NEON lane order) and the XYZW dest mask, so neither costs an
+// instruction. `result` (RQSCRATCH or a VF-cache slot) is only read.
 // `exactZero` is cop2EmitMulExactZero's predicate, or NoVReg where the op has
 // no U model; it is clobbered. `overflow` is the same for MAC O, and is only
-// read.
-// Uses RQSCRATCH2, RQSCRATCH3 as temporaries.
+// read. Uses RQSCRATCH2 as a temporary.
 static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATCH,
 	const a64::VRegister& exactZero = a64::NoVReg,
 	const a64::VRegister& overflow = a64::NoVReg)
 {
-	const bool statusLive = cop2StatusFlagLive();
-	const bool macLive = cop2MacFlagLive();
-
-	if (!statusLive && !macLive)
+	if (!cop2StatusFlagLive() && !cop2MacFlagLive())
 		return;
 
-	// An empty dest mask is NOT a silent op. Every lane takes VU_MACx_CLEAR, so
-	// MAC reads back 0 and the STATUS cause nibble empties while the stickies
-	// stand — console case VUSTICKY_EMPTY_DEST_MASK_SILENT, which the
-	// interpreter already matches (applyBinaryMACOp runs the clear + STAT
-	// update; _getDst returns &RDzero for fd == 0, it does not skip the op) and
-	// which x86 also matches, since REC_COP2_mVU0 has no such early-out and
-	// reaches mVUupdateFlags with AND_XYZW == 0.
-	//
-	// Returning early here instead left the PREVIOUS FMAC's MAC standing across
-	// the masked op.
+	const a64::VRegister all = s_flagRunAll;
+	const a64::VRegister last = s_flagRunLast;
+
 	if (xyzw == 0)
 	{
-		if (macLive)
-			armAsm->Str(a64::wzr, armVU0Mem(&VU0.VI[REG_MAC_FLAG]));
-		if (statusLive)
-		{
-			// Same doNonSticky clear the full path below uses: drop current
-			// Z/S and U/O, keep I/D and every sticky bit.
-			armAsm->Ldr(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
-			armAsm->And(RWSCRATCH, RWSCRATCH, 0xfffc00ff);
-			armAsm->Str(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
-			s_cop2DenormInScratch = true;
-		}
-		return; // no lane written, so nothing to flush either
+		armAsm->Movi(last.V2D(), 0);
 	}
-
-	// --- Pack sign and zero lanes into the 8-bit MAC value ---
-	// One CMLT + FCMEQ + SLI + AND + ADDV chain (armEmitPackSignZeroBits); the
-	// weight vector carries the PS2 MAC bit order (bit0=W, bit3=X — the reverse
-	// of NEON lane order) and the XYZW dest mask, so neither costs an
-	// instruction. Only q29/q31 are touched — q27 as well when the caller
-	// brought a U predicate, and it owns that one — so a result parked in
-	// RQSCRATCH (q30) survives for the caller's cop2ApplyDestMask.
-	const bool doUnderflow = exactZero.IsValid();
-	const bool doOverflow = overflow.IsValid();
-	u128 weights;
-	for (int lane = 0; lane < 4; lane++)
-		weights._u32[lane] = armPackLaneWeight(lane, static_cast<u32>(xyzw), /*reverse=*/true, 0,
-			doUnderflow, doOverflow);
-
-	const a64::Register macFlag = a64::w3;
-	armEmitPackSignZeroBits(macFlag, result, RQSCRATCH2, RQSCRATCH3, RQSCRATCH2,
-		[&](const a64::VRegister& w) { armLoadConstant128(w, &weights); }, exactZero, overflow);
-
-	// --- Write MAC flag to VU0.VI[REG_MAC_FLAG] ---
-	if (macLive)
-		armAsm->Str(macFlag, armVU0Mem(&VU0.VI[REG_MAC_FLAG]));
-
-	// --- Update denormalized status flag ---
-	// (macFlag is still needed here even when the MAC store was dead — the
-	// status Z/S bits derive from the same lane extraction.)
-	if (statusLive)
+	else
 	{
-		// Load current denorm flag
-		armAsm->Ldr(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
-
-		// Clear current Z/S (denorm bits 8-15) AND current U/O (bits 16-17),
-		// preserving current I/D (bits 18-19, owned by the DIV-unit ops) and
-		// every sticky bit — x86 mVUupdateFlags' doNonSticky clear, AND
-		// 0xfffc00ff. Encodable as a logical immediate (one circular zero run).
-		armAsm->And(RWSCRATCH, RWSCRATCH, 0xfffc00ff);
-
-		// Z and S take a nibble each in both halves of the denormalized word,
-		// so the MAC value drops straight in twice: sticky at bits 0-7, current
-		// at 8-15. With U in the MAC its nibble has to be kept out of both.
-		a64::Register zs = macFlag;
-		if (doUnderflow || doOverflow)
-		{
-			zs = a64::w1;
-			armAsm->And(zs, macFlag, 0xff);
-		}
-
-		// OR into sticky bits (0-7) — accumulates over time
-		armAsm->Orr(RWSCRATCH, RWSCRATCH, zs);
-
-		// OR (<< 8) into current bits (8-15) — this instruction's result
-		armAsm->Orr(RWSCRATCH, RWSCRATCH, a64::Operand(zs, a64::LSL, 8));
-
-		if (doUnderflow || doOverflow)
-		{
-			// STATUS carries one U and one O for the whole FMAC where MAC
-			// carries four of each, so each nibble is OR-reduced to a bit.
-			// Current U/O sit at denorm 16 and 17 and their stickies six along,
-			// so pairing them first makes the placement one shift for both.
-			if (doUnderflow)
-			{
-				armAsm->Tst(macFlag, 0x0f00);
-				armAsm->Cset(a64::w1, a64::ne);
-			}
-			if (doOverflow)
-			{
-				armAsm->Tst(macFlag, 0xf000);
-				armAsm->Cset(a64::w2, a64::ne);
-				if (doUnderflow)
-					armAsm->Orr(a64::w1, a64::w1, a64::Operand(a64::w2, a64::LSL, 1));
-				else
-					armAsm->Lsl(a64::w1, a64::w2, 1);
-			}
-			armAsm->Orr(a64::w1, a64::w1, a64::Operand(a64::w1, a64::LSL, 6));
-			armAsm->Orr(RWSCRATCH, RWSCRATCH, a64::Operand(a64::w1, a64::LSL, 16));
-		}
-
-		// Store back. The value stays live in RWSCRATCH — let the matching
-		// normalize in this op's endMacroOp skip its reload (see
-		// s_cop2DenormInScratch).
-		armAsm->Str(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
-		s_cop2DenormInScratch = true;
+		const bool doUnderflow = exactZero.IsValid();
+		const bool doOverflow = overflow.IsValid();
+		u128 weights;
+		for (int lane = 0; lane < 4; lane++)
+			weights._u32[lane] = armPackLaneWeight(lane, static_cast<u32>(xyzw), /*reverse=*/true, 0,
+				doUnderflow, doOverflow);
+		armEmitPackSignZeroLanes(result, RQSCRATCH2, last, RQSCRATCH2,
+			[&](const a64::VRegister& w) { armLoadConstant128(w, &weights); }, exactZero, overflow);
 	}
+
+	if (s_cop2VfCache.flagRunOpen)
+		armAsm->Orr(all.V16B(), all.V16B(), last.V16B());
+	else
+		armAsm->Mov(all.V16B(), last.V16B());
+	s_cop2VfCache.flagRunOpen = true;
 }
 
 // The MAC U bit of a multiply, as the per-lane predicate cop2EmitFlagUpdate
@@ -1277,32 +1269,14 @@ static a64::VRegister cop2EmitMulOverflow(int xyzw, const a64::VRegister& a,
 
 void setupMacroOp_arm64(int mode)
 {
-	// Defensive: the forwarding token never legitimately survives an op
-	// boundary (set + consumed within one flag-update -> normalize pair).
-	s_cop2DenormInScratch = false;
-
 	// VU0 sync is gated on EEINST analysis (EEINST_COP2_SYNC_VU0 / FINISH_VU0).
 	// In the common case where the analysis says no sync is needed, this emits
 	// zero instructions (per-op recXXX gates sync via COP2_Interlock /
 	// mVUSyncVU0 / mVUFinishVU0).
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 
-	if (mode & 0x10) // Status/MAC flags will be updated
-	{
-		// EP-4 lazy normalization: denormalize VU0's status into the
-		// cop2Rec.denormStatusFlag scratch only at a chain START —
-		// EEINST_COP2_DENORMALIZE_STATUS_FLAG, the x86 "first denormalizer"
-		// marker (setupMacroOp, microVU_Macro.inl). Ops later in the chain
-		// emit NOTHING here: the scratch is a memory slot that persists
-		// across ops (x86 needs a VI-backup store in endMacroOp to park its
-		// gprF0; we get persistence for free), and its dead-op protocol is
-		// unchanged — a status-dead op skips its RMW, which is exact because
-		// the slot simply carries the previous live value forward. The
-		// matching normalize is gated on the chain-END mark in
-		// endMacroOp_arm64; see cop2StatusDenormAtSetup for the seam list.
-		if (cop2StatusDenormAtSetup())
-			cop2EmitDenormalizeStatusFlag();
-	}
+	// mode & 0x10 (the op updates MAC and STATUS): nothing to set up. The op's
+	// cop2EmitFlagUpdate joins the flag run.
 
 	if (mode & 0x01) // Q register will be read — load into RQSCRATCH3
 	{
@@ -1324,26 +1298,8 @@ void endMacroOp_arm64(int mode)
 		// DIV/SQRT/RSQRT write Q inline — no global store needed here.
 	}
 
-	if (mode & 0x10) // Status/MAC flags were updated
-	{
-		// EP-4 lazy normalization: write VI[REG_STATUS_FLAG] back only at the
-		// chain END — EEINST_COP2_NORMALIZE_STATUS_FLAG, which COP2FlagHackPass
-		// places on the last status write before every consumer seam (CFC2/CTC2
-		// of STATUS, VCALLMS, SB/SH/SW, block end via CommitAllFlags), so VI is
-		// architecturally current whenever anything outside the chain can read
-		// it. Mid-chain ops emit nothing here; VI stays stale and the denorm
-		// scratch is authoritative (see cop2EmitNormalizeStatusFlag). With
-		// vuFlagHack off both gates are always-true — per-op lockstep, the
-		// pre-EP-4 shape.
-		if (cop2StatusNormAtEnd())
-			cop2EmitNormalizeStatusFlag();
-	}
-
 	// microVU0 state teardown — flushPartialForCOP2 + cop2=0 + regAlloc reset.
 	mVUmacroEndCOP2State();
-
-	// Defensive: normalize (or its liveness skip) has ended the token's window.
-	s_cop2DenormInScratch = false;
 }
 
 // Macro for COP2 arithmetic ops that go through the setup/teardown pipeline.
@@ -1366,44 +1322,22 @@ void endMacroOp_arm64(int mode)
 extern void _vu0FinishMicro();
 extern void _vu0WaitMicro();
 
-// VE-08: thin sync helpers for the rec-emitted COP2 sync sites below.
-// Non-static so the recompiler tests can pin the contract.
-//
-// The emitted site (cop2EmitConditionalSync) has already
+// Every COP2 sync site calls vu0SyncThin (VU0.cpp), the interpreter's
+// vu0Sync minus its wrapper. The emitted site (cop2EmitConditionalSync) has
+// already
 //   (a) checked VPU_STAT bit 0 (Tbz — kills the VU0-idle calls before they
 //       get here; the generic _vu0run re-check is dropped), and
 //   (b) flushed the absolute cpuRegs.cycle (armFlushCycleDelta).
 // EE rec is running by construction — only rec-emitted code reaches these —
 // so _vu0run's interp-only intUpdateCPUCycles probe is dead here too.
 //
-// Shape mirrors AetherSX2's unified vuSync(cpu, interlocked): a bare delta
-// clamp + CpuVU0->Execute in tail position, no frame, no EmuConfig load
-// (SD865 locked-60: aether's vuSync runs 0.22 Mcyc/f where our generic
-// _vu0run specialization paid 0.60 for the same payload).
-//
-// The dispatch DECISIONS are bit-identical to _vu0run's sync path — same
-// >= 0 gate, same 16-cycle floor. (Aether additionally skips delta == 0;
-// that shifts VU0 run-ahead timing and moved the UYA stepdiff signature
-// off the known-benign 0x0013d208 timer block, so it was dropped —
-// wrapper thinning only, no timing change.) Pinned by EeVu0SyncThin.*.
-
-// Exact catch-up (interlocked COP2 ops) — vu0Sync minus the wrapper.
-void vu0SyncThin()
-{
-	const s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
-	if (runCycles >= 0)
-		CpuVU0->Execute(runCycles);
-}
-
-// Non-interlocked catch-up with the 16-cycle run-ahead floor (mirrors
-// _vu0run / upstream CalculateMinRunCycles — overshooting the EE is fine
-// here; the next sync sees a negative delta and no-ops).
-void vu0SyncRunAheadThin()
-{
-	const s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
-	if (runCycles >= 0)
-		CpuVU0->Execute(runCycles < 16 ? 16 : runCycles);
-}
+// A sync runs VU0 exactly to the EE's clock: a negative delta runs nothing,
+// any other runs exactly the delta, 0 included, and an M-bit does not cut the
+// run short. VU0 never runs past the EE's clock: a VU0 program waiting on a
+// register the EE writes would spend cycles beyond it in its wait loop before
+// the write that follows, and see the write late. Nor does it stop short at an
+// M-bit: the EE's next write would land before VU0 used the value it replaces.
+// Pinned by EeVu0SyncThin.* and EeVu0WaitRelease.*.
 
 // SL-2: seam preparation for the conditional VU0 sync below — the retain
 // variant of iFlushCall(FLUSH_FREE_XMM | FLUSH_FREE_VU0) these sites used to
@@ -1416,7 +1350,7 @@ void vu0SyncRunAheadThin()
 //    raw-preserves the caller-saved pool registers around the C calls, so
 //    the values survive both paths in-register. Sound for the same reason
 //    the old writeback-keep + reload was: the VU0-sync callees
-//    (vu0SyncThin/RunAheadThin/_vu0FinishMicro/_vu0WaitMicro →
+//    (vu0SyncThin/_vu0FinishMicro/_vu0WaitMicro →
 //    CpuVU0->Execute) have no path that reads OR writes EE GPRs or fprc —
 //    stale canonical memory during the call is unobservable.
 //  - VIREG entries are freed WITH writeback: VU0 execution writes VU0.VI, so
@@ -1427,6 +1361,7 @@ void vu0SyncRunAheadThin()
 //    compile cache (q16-q20) dies at any C seam.
 static void cop2FlushForConditionalSync()
 {
+	cop2FlagRunClose(); // the VU0 program that may run reads and writes MAC/STATUS
 	cop2VfCacheFlush();
 
 	for (int i = 0; i < NUM_ARM_NEON_REGS; i++)
@@ -1471,29 +1406,27 @@ enum : int
 {
 	kCop2SyncStubSyncFinish, // vu0SyncThin + _vu0FinishMicro (interlocked op)
 	kCop2SyncStubSyncWait, // vu0SyncThin + _vu0WaitMicro (interlocked QMTC2/CTC2)
-	kCop2SyncStubSyncExact, // vu0SyncThin (non-interlock sync in an interlocked block)
-	kCop2SyncStubSyncRunAhead, // vu0SyncRunAheadThin (non-interlock sync)
+	kCop2SyncStubSyncExact, // vu0SyncThin (non-interlocked op, or interlocked with no wait)
 	kCop2SyncStubFinish, // _vu0FinishMicro (finish-only)
 	kCop2SyncStubCount
 };
 static const u8* s_cop2SyncStubs[kCop2SyncStubCount];
 
-// Parked-spin bounce, run-ahead stub only (the "parked" tail below).
+// Parked-spin bounce, exact-sync stub only (the "parked" tail below).
 //
-// UYA's VU0 runs one program that never ends: between jobs it sits in a
-// NOP-only wait loop on a VI register the EE writes. About two thirds of the
-// run-ahead syncs it sees find it still there, and all recMicroVU0::Execute
-// does with them is mVUspinBounce: VU0.cycle += max(delta, 16). Reaching
-// that answer cost the pin flush and reload, the register saves and two C
-// calls. While mVU0ParkedSpin is armed, the stub answers it here instead,
-// before touching the stack or the pins.
+// A VU0 program can sit in a NOP-only wait loop on a VI register the EE
+// writes. For a sync that finds it still there, all recMicroVU0::Execute does
+// is mVUspinBounce: VU0.cycle += delta.
+// While mVU0ParkedSpin is armed, the stub answers that here, before touching
+// the stack or the pins, instead of paying for the pin flush and reload, the
+// register saves and two C calls.
 //
 // It has to leave behind exactly what the C++ path does, step for step:
-//   vu0SyncRunAheadThin: publishes cpuRegs.cycle (the slow path's
+//   vu0SyncThin: publishes cpuRegs.cycle (the slow path's
 //     armFlushCycleDelta) and does nothing more when the s32 delta is
 //     negative.
 //   recMicroVU0::Execute: clears VUFLAG_MFLAGSET, bounces (VU0.cycle +=
-//     the floored delta), raises the VU0 interrupt if flags bit 2 is set.
+//     delta), raises the VU0 interrupt if flags bit 2 is set.
 // Arming guarantees the bounce's other preconditions (see mVU0ArmParkedSpin),
 // so what is left to test per sync is the loop condition, which reads the
 // two VI registers the EE writes, and the interrupt bit, which sends the
@@ -1534,15 +1467,11 @@ static void cop2EmitParkedSpinTest(a64::Label* slow, a64::Label* parked)
 // The verdict half: w17 = VU0.flags. Ends in Ret.
 static void cop2EmitParkedSpinBounce()
 {
-	a64::Label negative, floored;
+	a64::Label negative;
 	armFlushCycleDelta(a64::x16); // x16 = cpuRegs.cycle, published
 	armAsm->Ldr(a64::x8, armVU0Mem(&VU0.cycle));
 	armAsm->Sub(a64::w16, a64::w16, a64::w8); // (s32)(cpuRegs.cycle - VU0.cycle)
 	armAsm->Tbnz(a64::w16, 31, &negative);
-	armAsm->Cmp(a64::w16, 16);
-	armAsm->B(&floored, a64::ge);
-	armAsm->Mov(a64::w16, 16);
-	armAsm->Bind(&floored);
 	armAsm->Add(a64::x8, a64::x8, a64::Operand(a64::w16, a64::UXTW));
 	armAsm->Str(a64::x8, armVU0Mem(&VU0.cycle));
 	armAsm->And(a64::w17, a64::w17, ~static_cast<u32>(VUFLAG_MFLAGSET));
@@ -1619,8 +1548,7 @@ void cop2DynGenSyncStubs()
 {
 	s_cop2SyncStubs[kCop2SyncStubSyncFinish] = cop2DynGenOneSyncStub(vu0SyncThin, _vu0FinishMicro);
 	s_cop2SyncStubs[kCop2SyncStubSyncWait] = cop2DynGenOneSyncStub(vu0SyncThin, _vu0WaitMicro);
-	s_cop2SyncStubs[kCop2SyncStubSyncExact] = cop2DynGenOneSyncStub(vu0SyncThin, nullptr);
-	s_cop2SyncStubs[kCop2SyncStubSyncRunAhead] = cop2DynGenOneSyncStub(vu0SyncRunAheadThin, nullptr, /*parkedSpin=*/true);
+	s_cop2SyncStubs[kCop2SyncStubSyncExact] = cop2DynGenOneSyncStub(vu0SyncThin, nullptr, /*parkedSpin=*/true);
 	s_cop2SyncStubs[kCop2SyncStubFinish] = cop2DynGenOneSyncStub(nullptr, _vu0FinishMicro);
 }
 
@@ -1667,12 +1595,6 @@ void cop2EmitConditionalSync(bool interlock, void (*finishFunc)())
 	// Handle interlock (bit 0 set): COP2_Interlock pattern
 	if (interlock)
 	{
-		// An interlocked COP2 op anywhere in the block means VU0 timing must be
-		// exact: forbid the non-interlock run-ahead for the rest of the block so
-		// a later sync can't overshoot the cycle this interlock waits on. Mirrors
-		// upstream's block-level s_nBlockInterlocked (set in COP2_Interlock).
-		s_nBlockInterlocked = true;
-
 		// Interlock requires sync — check if analysis says VU0 could be running
 		if (g_pCurInstInfo->info & EEINST_COP2_SYNC_VU0)
 		{
@@ -1714,17 +1636,7 @@ void cop2EmitConditionalSync(bool interlock, void (*finishFunc)())
 		armAsm->Add(RECCYCLE, RECCYCLE, cycles);
 	recEeNoteChargeSite(EeChargeSite::Cop2SyncPlain);
 
-	if (needsSync)
-	{
-		// Non-interlocked catch-up: run a 16-cycle minimum to amortize the mVU
-		// dispatch envelope over small blocks (6dc5087cb). If the block also
-		// contains an interlocked op, fall back to the exact sync.
-		armEmitCall(s_cop2SyncStubs[s_nBlockInterlocked ? kCop2SyncStubSyncExact : kCop2SyncStubSyncRunAhead]);
-	}
-	else
-	{
-		armEmitCall(s_cop2SyncStubs[kCop2SyncStubFinish]);
-	}
+	armEmitCall(s_cop2SyncStubs[needsSync ? kCop2SyncStubSyncExact : kCop2SyncStubFinish]);
 }
 
 namespace R5900 {
@@ -2441,8 +2353,8 @@ void recCOP2_VMADD()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
-	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
-	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
+	const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2));
+	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2));
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
 	cop2EmitDefectiveMul(rd, fs, ft, kCop2MulDeficitScratch, false);
 	const a64::VRegister acc = cop2GetACC();
@@ -2461,7 +2373,7 @@ void recCOP2_VMSUB()
 	setupMacroOp_arm64(0x110);
 
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
-	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
+	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Ft_cop2));
 	cop2ClampOperandInto(RQSCRATCH2, fs);
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
 	cop2EmitDefectiveMul(rd, RQSCRATCH2, ft, kCop2MulDeficitScratch, false);
@@ -2489,13 +2401,13 @@ void recCOP2_VMSUB()
 		setupMacroOp_arm64(0x110); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		a64::VRegister mulA = fs; \
-		if (clampFs) \
+		if (clampFs || cop2ClampProducts()) \
 		{ \
 			cop2ClampOperandInto(RQSCRATCH, fs); \
 			mulA = RQSCRATCH; \
 		} \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
-		if (clampFtAcc) \
+		if (clampFtAcc || cop2ClampProducts()) \
 			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
 		cop2EmitDefectiveMul(rd, mulA, RQSCRATCH2, kCop2MulDeficitScratch, false); \
@@ -2529,10 +2441,11 @@ COP2_MADD_BC(MSUBw, cop2EmitAccSub, 3, false, false)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x111); \
-		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
-		cop2EmitDefectiveMul(rd, fs, RQSCRATCH2, kCop2MulDeficitScratch, false); \
+		cop2EmitDefectiveMul(rd, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		emitOp(rd, acc, rd); \
 		cop2ClampResultReg(rd); \
@@ -2550,10 +2463,11 @@ COP2_MADD_Q(MSUBq, cop2EmitAccSub)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
-		cop2EmitDefectiveMul(rd, fs, RQSCRATCH2, kCop2MulDeficitScratch, false); \
+		cop2EmitDefectiveMul(rd, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		emitOp(rd, acc, rd); \
 		cop2ClampResultReg(rd); \
@@ -2598,6 +2512,8 @@ void recCOP2_VOPMSUB()
 	const a64::VRegister fsRot = a64::VRegister(28, 128);
 	const a64::VRegister ftRot = a64::VRegister(27, 128);
 	cop2EmitOpRotate(fs, ft, fsRot, ftRot);
+	cop2ProductOperand(fsRot, fsRot);
+	cop2ProductOperand(ftRot, ftRot);
 
 	// Separate FMUL+FSUB for PS2 rounding. The rotated pair holds q27 and q28,
 	// so the deficit's second scratch is RQSCRATCH2, which this op never uses.
@@ -2623,11 +2539,13 @@ void recCOP2_VOPMSUB()
 		const a64::VRegister ft = cop2GetVF(_Ft_cop2); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, ft) : a64::NoVReg; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
+		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, ft) : ft; \
 		const a64::VRegister uz = isMul \
-			? cop2EmitMulExactZero(_XYZW_cop2, fs, ft) : a64::NoVReg; \
+			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
 		const a64::VRegister rdA = cop2ResultRegACC(_XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
-		emitOp(rdA, fs, ft, &ov, &sgn); \
+		emitOp(rdA, mulA, mulB, &ov, &sgn); \
 		cop2ClampResultReg(rdA); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
@@ -2700,11 +2618,13 @@ COP2_ACCUM_BC(MULAw, cop2EmitMul, 3, true)
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
+		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, RQSCRATCH2) : RQSCRATCH2; \
 		const a64::VRegister uz = isMul \
-			? cop2EmitMulExactZero(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
+			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
 		const a64::VRegister rdA = cop2ResultRegACC(_XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
-		emitOp(rdA, fs, RQSCRATCH2, &ov, &sgn); \
+		emitOp(rdA, mulA, mulB, &ov, &sgn); \
 		cop2ClampResultReg(rdA); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
@@ -2725,11 +2645,13 @@ COP2_ACCUM_Q(MULAq, cop2EmitMul, true)
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
+		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, RQSCRATCH2) : RQSCRATCH2; \
 		const a64::VRegister uz = isMul \
-			? cop2EmitMulExactZero(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
+			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
 		const a64::VRegister rdA = cop2ResultRegACC(_XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
-		emitOp(rdA, fs, RQSCRATCH2, &ov, &sgn); \
+		emitOp(rdA, mulA, mulB, &ov, &sgn); \
 		cop2ClampResultReg(rdA); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
@@ -2747,8 +2669,8 @@ COP2_ACCUM_I(MULAi, cop2EmitMul, true)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
-		const a64::VRegister ft = cop2GetVF(_Ft_cop2); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2)); \
 		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
@@ -2776,12 +2698,14 @@ COP2_MADDA_OP(MSUBA, cop2EmitSub)
 		setupMacroOp_arm64(0x110); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		a64::VRegister mulA = fs; \
-		if (clampFs) \
+		if (clampFs || cop2ClampProducts()) \
 		{ \
 			cop2ClampOperandInto(RQSCRATCH, fs); \
 			mulA = RQSCRATCH; \
 		} \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
+		if (cop2ClampProducts()) \
+			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
 		cop2EmitDefectiveMul(RQSCRATCH, mulA, RQSCRATCH2, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
@@ -2807,9 +2731,10 @@ COP2_MADDA_BC(MSUBAw, cop2EmitSub, 3, false)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x111); \
-		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
-		cop2EmitDefectiveMul(RQSCRATCH, fs, RQSCRATCH2, kCop2MulDeficitScratch, false); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
+		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
 		emitOp(rdA, acc, RQSCRATCH); \
@@ -2827,9 +2752,10 @@ COP2_MADDA_Q(MSUBAq, cop2EmitSub)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
-		cop2EmitDefectiveMul(RQSCRATCH, fs, RQSCRATCH2, kCop2MulDeficitScratch, false); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
+		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
 		emitOp(rdA, acc, RQSCRATCH); \
@@ -2855,11 +2781,17 @@ void recCOP2_VOPMULA()
 	const a64::VRegister fsRot = a64::VRegister(28, 128);
 	const a64::VRegister ftRot = RQSCRATCH2;
 	cop2EmitOpRotate(fs, ft, fsRot, ftRot);
+	cop2ProductOperand(fsRot, fsRot);
+	cop2ProductOperand(ftRot, ftRot);
 
 	cop2EmitDefectiveMul(RQSCRATCH, fsRot, ftRot, kCop2MulDeficitScratch, false);
 	// After the multiply: the rotated operands are what both predicates read,
 	// and they exist only once it has run. The zero test goes first -- the
-	// overflow test's scale destroys the magnitudes it reads.
+	// overflow test's scale destroys the magnitudes it reads. The predicates
+	// want the words as they were, so a bounded pair is rotated again from fs
+	// and ft, which the model's call spares (EeFpuModelCall-arm64.h).
+	if (cop2ClampProducts() && CHECK_VU_EXACT(0))
+		cop2EmitOpRotate(fs, ft, fsRot, ftRot);
 	const a64::VRegister uz = cop2EmitMulExactZero(_XYZW_cop2, fsRot, ftRot);
 	const a64::VRegister ov = cop2EmitMulOverflow(_XYZW_cop2, fsRot, ftRot,
 		/*k=*/RQSCRATCH2);
@@ -3001,11 +2933,8 @@ void recCOP2_VFTOI15()
 // Emit SYNCFDIV: copy VU0.q to VU0.VI[REG_Q] and fold the DIV-unit D/I
 // results (VU0.statusflag bits 4-5) into the status chain.
 //
-// EP-4: the D/I update goes through the DENORMALIZED scratch, not VI — the
-// DIV-family ops are unconditional status writers (COP2FlagHackPass forces
-// their EEINST_COP2_STATUS_FLAG), so they carry the chain's denormalize/
-// normalize marks like any FMAC and this site is the op's "flag update".
-// Denorm-space RMW mirrors x86 mVU_DIV's cop2 path (microVU_Lower.inl:
+// The D/I update goes through the DENORMALIZED scratch: denormalize VI,
+// RMW, normalize, every time. Denorm-space RMW mirrors x86 mVU_DIV's cop2 path (microVU_Lower.inl:
 // gprF &= ~0xc0000 clears CURRENT I/D only; gprF |= divFlag, where
 // divI/divD = 0x1040000/0x2080000 set current+sticky together). Sticky D/I
 // therefore ACCUMULATE across divides — x86 shape, diverging from interp's
@@ -3017,12 +2946,9 @@ static void cop2EmitSyncFDiv()
 	armAsm->Ldr(RWSCRATCH, armVU0Mem(&VU0.q));
 	armAsm->Str(RWSCRATCH, armVU0Mem(&VU0.VI[REG_Q]));
 
-	// Chain start on this op: seed the scratch from VI (leaves the value in
-	// RWSCRATCH). Mid-chain: reload the persistent scratch.
-	if (cop2StatusDenormAtSetup())
-		cop2EmitDenormalizeStatusFlag();
-	else
-		armAsm->Ldr(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
+	// Seed the scratch from VI (leaves the value in RWSCRATCH). The flag run
+	// was written to VI before this op (cop2FlagRunClosesBefore).
+	cop2EmitDenormalizeStatusFlag();
 
 	// scratch = (scratch & ~0xc0000) | (DI << 14) | (DI << 20)
 	// DI = statusflag & 0x30 (norm-position current D/I): <<14 lands the
@@ -3035,11 +2961,8 @@ static void cop2EmitSyncFDiv()
 	armAsm->Str(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
 	s_cop2DenormInScratch = true;
 
-	// Chain end on this op: write VI back (consumes RWSCRATCH via the token,
-	// so no reload). Mid-chain: VI stays stale, scratch is authoritative.
-	if (cop2StatusNormAtEnd())
-		cop2EmitNormalizeStatusFlag();
-	s_cop2DenormInScratch = false;
+	// Write VI back (consumes RWSCRATCH via the token, so no reload).
+	cop2EmitNormalizeStatusFlag();
 }
 
 /*	The div unit has no denormal encoding: an operand whose exponent field is

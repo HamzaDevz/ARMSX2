@@ -322,6 +322,12 @@ bool TraceLogFilters::operator!=(const TraceLogFilters& right) const
 	return !this->operator==(right);
 }
 
+// A value from a settings file that is not one of the three is Auto.
+static ThreadSetting ValidThreadSetting(ThreadSetting value)
+{
+	return static_cast<u8>(value) <= static_cast<u8>(ThreadSetting::Off) ? value : ThreadSetting::Auto;
+}
+
 static constexpr const char* s_speed_hack_names[] = {
 	"mvuFlag",
 	"instantVU1",
@@ -417,7 +423,7 @@ Pcsx2Config::SpeedhackOptions& Pcsx2Config::SpeedhackOptions::DisableAll()
 	bitset = 0;
 	EECycleRate = 0;
 	EECycleSkip = 0;
-	iopThreadLag = IopThread::kDefaultLag;
+	iopThreadLag = IopThread::kDefaultSettingLag;
 
 	return *this;
 }
@@ -432,10 +438,11 @@ void Pcsx2Config::SpeedhackOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(IntcStat);
 	SettingsWrapBitBool(WaitLoop);
 	SettingsWrapBitBool(vuFlagHack);
-	SettingsWrapBitBool(vuThread);
+	SettingsWrapIntEnumEx(VU1ThreadChoice, "VU1ThreadChoice");
 	SettingsWrapBitBool(vu1Instant);
-	SettingsWrapBitBool(iopThread);
+	SettingsWrapIntEnumEx(IOPThreadChoice, "IOPThreadChoice");
 	SettingsWrapBitBool(iopThreadLockstep);
+	SettingsWrapBitBool(iopThreadDeferSif);
 	SettingsWrapEntry(iopThreadLag);
 	SettingsWrapBitBool(DynamicEECycleRate);
 	SettingsWrapEntry(DynamicEECycleRateTrace);
@@ -443,6 +450,8 @@ void Pcsx2Config::SpeedhackOptions::LoadSave(SettingsWrapper& wrap)
 	EECycleRate = std::clamp(EECycleRate, MIN_EE_CYCLE_RATE, MAX_EE_CYCLE_RATE);
 	EECycleSkip = std::min(EECycleSkip, MAX_EE_CYCLE_SKIP);
 	iopThreadLag = IopThread::ClampLag(iopThreadLag);
+	VU1ThreadChoice = ValidThreadSetting(VU1ThreadChoice);
+	IOPThreadChoice = ValidThreadSetting(IOPThreadChoice);
 }
 
 Pcsx2Config::ProfilerOptions::ProfilerOptions()
@@ -774,6 +783,7 @@ Pcsx2Config::GSOptions::GSOptions()
 
 	PCRTCAntiBlur = true;
 	DisableInterlaceOffset = false;
+	MovieCombDeinterlace = false;
 	PCRTCOffsets = false;
 	PCRTCOverscan = false;
 	IntegerScaling = false;
@@ -781,6 +791,7 @@ Pcsx2Config::GSOptions::GSOptions()
 	LinearPresent = GSPostBilinearMode::BilinearSmooth;
 	UseDebugDevice = false;
 	UseBlitSwapChain = false;
+	DisableSwapChainPreRotation = false;
 	DisableShaderCache = false;
 	PrecompilePipelines = true;
 	DisableFramebufferFetch = false;
@@ -906,6 +917,7 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 		OpEqu(HWDownloadMode) &&
 		OpEqu(CASMode) &&
 		OpEqu(Upscaler) &&
+		OpEqu(MetalFXQuality) &&
 		OpEqu(Dithering) &&
 		OpEqu(MaxAnisotropy) &&
 		OpEqu(SWExtraThreads) &&
@@ -957,6 +969,7 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 
 		OpEqu(ShaderChainEnabled) &&
 		OpEqu(ShaderChainPreset) &&
+		OpEqu(ShaderChainScale) &&
 
 		OpEqu(LsfgEnabled) &&
 		OpEqu(LsfgMultiplier) &&
@@ -982,14 +995,14 @@ bool Pcsx2Config::GSOptions::operator!=(const GSOptions& right) const
 bool Pcsx2Config::GSOptions::IsRestartOption(const char* ini_key)
 {
 	// INI key names for the fields compared in RestartOptionsAreEqual below; keep the
-	// two in sync. Names match the field names except BackThread, which is stored
-	// as "GSBackThreadMode".
+	// two in sync. Names match the field names.
 	static constexpr const char* keys[] = {
 		"Renderer",
 		"Adapter",
 		"UseDebugDevice",
 		"DebugLabels",
 		"UseBlitSwapChain",
+		"DisableSwapChainPreRotation",
 		"DisableShaderCache",
 		"PrecompilePipelines",
 		"DisableFramebufferFetch",
@@ -997,7 +1010,6 @@ bool Pcsx2Config::GSOptions::IsRestartOption(const char* ini_key)
 		"ForceMaliFramebufferFetch",
 		"OverrideTextureBarriers",
 		"DepthFeedbackMode",
-		"GSBackThreadMode",
 		"HWAA1",
 		"ExclusiveFullscreenControl",
 	};
@@ -1019,6 +1031,7 @@ bool Pcsx2Config::GSOptions::RestartOptionsAreEqual(const GSOptions& right) cons
 		   // instance creation -- toggling it in place would silently do nothing.
 		   OpEqu(DebugLabels) &&
 		   OpEqu(UseBlitSwapChain) &&
+		   OpEqu(DisableSwapChainPreRotation) &&
 		   OpEqu(DisableShaderCache) &&
 		   OpEqu(PrecompilePipelines) &&
 		   OpEqu(DisableFramebufferFetch) &&
@@ -1026,7 +1039,6 @@ bool Pcsx2Config::GSOptions::RestartOptionsAreEqual(const GSOptions& right) cons
 		   OpEqu(ForceMaliFramebufferFetch) &&
 		   OpEqu(OverrideTextureBarriers) &&
 		   OpEqu(DepthFeedbackMode) &&
-		   OpEqu(BackThread) &&
 		   OpEqu(HWAA1) &&
 		   OpEqu(ExclusiveFullscreenControl);
 }
@@ -1066,6 +1078,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	// using these variables, we need to use the old names. Maybe post 2.0 we can change this.
 	SettingsWrapBitBoolEx(PCRTCAntiBlur, "pcrtc_antiblur");
 	SettingsWrapBitBoolEx(DisableInterlaceOffset, "disable_interlace_offset");
+	SettingsWrapBitBoolEx(MovieCombDeinterlace, "movie_comb_deinterlace");
 	SettingsWrapBitBoolEx(PCRTCOffsets, "pcrtc_offsets");
 	SettingsWrapBitBoolEx(PCRTCOverscan, "pcrtc_overscan");
 	SettingsWrapBitBool(IntegerScaling);
@@ -1074,6 +1087,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(DebugLabels);
 	SettingsWrapBitBool(DumpDrawLog);
 	SettingsWrapBitBool(UseBlitSwapChain);
+	SettingsWrapBitBool(DisableSwapChainPreRotation);
 	SettingsWrapBitBool(DisableShaderCache);
 	SettingsWrapBitBool(PrecompilePipelines);
 	SettingsWrapBitBool(DisableFramebufferFetch);
@@ -1189,6 +1203,13 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapIntEnumEx(HWDownloadMode, "HWDownloadMode");
 	SettingsWrapIntEnumEx(CASMode, "CASMode");
 	SettingsWrapIntEnumEx(Upscaler, "Upscaler");
+	{
+		int quality = static_cast<int>(MetalFXQuality);
+		SettingsWrapEntryEx(quality, "MetalFXQuality");
+		if (quality < 0 || quality >= static_cast<int>(GSMetalFXQuality::MaxCount))
+			quality = static_cast<int>(DEFAULT_METALFX_QUALITY);
+		MetalFXQuality = static_cast<GSMetalFXQuality>(quality);
+	}
 	SettingsWrapBitfieldEx(CAS_Sharpness, "CASSharpness");
 	// Bitfield, not Entry: FSR_Sharpness is a u8, same as CAS_Sharpness above.
 	SettingsWrapBitfieldEx(FSR_Sharpness, "FSRSharpness");
@@ -1215,9 +1236,8 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapIntEnumEx(TriFilter, "TriFilter");
 	SettingsWrapBitfieldEx(OverrideTextureBarriers, "OverrideTextureBarriers");
 	SettingsWrapIntEnumEx(DepthFeedbackMode, "DepthFeedbackMode");
-	// An integer on disk: 0 is off, any other value on. Older builds stored a four-way mode whose
-	// "on" value was 3, and the settings UIs bind the key as an integer.
-	BackThread = wrap.EntryBitfield(CURRENT_SETTINGS_SECTION, "GSBackThreadMode", BackThread ? 1 : 0, BackThread ? 1 : 0) != 0;
+	SettingsWrapIntEnumEx(SplitChoice, "GSSplitChoice");
+	SplitChoice = ValidThreadSetting(SplitChoice);
 
 	SettingsWrapBitfield(ShadeBoost_Brightness);
 	SettingsWrapBitfield(ShadeBoost_Contrast);
@@ -1234,6 +1254,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 
 	SettingsWrapEntryEx(ShaderChainEnabled, "ShaderChainEnabled");
 	SettingsWrapEntryEx(ShaderChainPreset, "ShaderChainPreset");
+	SettingsWrapEntryEx(ShaderChainScale, "ShaderChainScale");
 
 	SettingsWrapEntryEx(LsfgEnabled, "LsfgEnabled");
 	// Bitfield, not Entry: LsfgMultiplier is a u8, and the plain entry wrapper has no
@@ -2125,6 +2146,13 @@ Pcsx2Config::AchievementsOptions::AchievementsOptions()
 	EncoreMode = false;
 	SpectatorMode = false;
 	UnofficialTestMode = false;
+	// Off on Android, whose RetroAchievements settings have the switch to turn them on. The other
+	// front ends have no switch, so they keep the bonus sets the site gives them.
+#ifdef __ANDROID__
+	BonusSets = false;
+#else
+	BonusSets = true;
+#endif
 	Notifications = true;
 	LeaderboardNotifications = true;
 	SoundEffects = true;
@@ -2163,6 +2191,7 @@ void Pcsx2Config::AchievementsOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBool(EncoreMode);
 	SettingsWrapBitBool(SpectatorMode);
 	SettingsWrapBitBool(UnofficialTestMode);
+	SettingsWrapBitBool(BonusSets);
 	SettingsWrapBitBool(Notifications);
 	SettingsWrapBitBool(LeaderboardNotifications);
 	SettingsWrapBitBool(SoundEffects);
@@ -2208,7 +2237,6 @@ Pcsx2Config::Pcsx2Config()
 	EnableFastBoot = true;
 	EnableRecordingTools = true;
 	EnableGameFixes = true;
-	EnablePrimeCorePlacement = true;
 	InhibitScreensaver = true;
 	UseSavestateSelector = true;
 	BackupSavestate = true;
@@ -2254,8 +2282,6 @@ void Pcsx2Config::LoadSaveCore(SettingsWrapper& wrap)
 	SettingsWrapBitBool(EnableNoInterlacingPatches);
 	SettingsWrapBitBool(EnableFastBoot);
 	SettingsWrapBitBool(EnableFastBootFastForward);
-	SettingsWrapBitBool(EnableThreadPinning);
-	SettingsWrapBitBool(EnablePrimeCorePlacement);
 	SettingsWrapBitBool(EnableRecordingTools);
 	SettingsWrapBitBool(EnableGameFixes);
 	SettingsWrapBitBool(SaveStateOnShutdown);

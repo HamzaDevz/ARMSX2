@@ -13,6 +13,10 @@
 #include <optional>
 #include <vector>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 // Macro used for removing some of the redtape involved in defining bitfield/union helpers.
 //
 #define BITFIELD32() \
@@ -188,12 +192,10 @@ enum class SpeedHack
 	MTVU,
 	EECycleRate,
 	IOPThread,
-	// The dynamic EE cycle-rate governor. It is in this enum because that is what
-	// gives it a bit in PerGameOverrides::speedhacks, which is how "the player wrote
-	// this key in the per-game file" is asked — and the governor has to know that,
-	// because a per-game key is an opt-in it must obey. It is NOT a game database
-	// key: gamedb-schema.json's speedHacks object is closed (additionalProperties
-	// false), so no entry can carry it until someone deliberately opens it.
+	// The dynamic EE cycle-rate governor. It is in this enum for its bit in
+	// PerGameOverrides::speedhacks, which records that the player wrote the key in the
+	// per-game file (an opt-in the governor must obey). Not a game database key:
+	// gamedb-schema.json's speedHacks object is closed (additionalProperties false).
 	DynamicEECycleRate,
 	MaxCount,
 };
@@ -451,6 +453,16 @@ enum class SavestateCompressionLevel : u8
 	VeryHigh = 3,
 };
 
+/// The player's choice for a thread the thread placement can add or remove: the VU1 thread, the IOP thread and the GS
+/// split. Stored as an integer; a missing key is Auto. Auto leaves it to the placement (Placement/PlacementRuntime.h),
+/// On and Off force it.
+enum class ThreadSetting : u8
+{
+	Auto = 0,
+	On = 1,
+	Off = 2,
+};
+
 enum class GSHardwareDownloadMode : u8
 {
 	Enabled,
@@ -503,10 +515,19 @@ enum class GSUpscaler : u8
 	SGSREdge,      ///< SGSR's edge-direction variant: same pass, directional Lanczos, dearer.
 };
 
+/// How large a picture MetalFX makes, as a share of the size on screen. Its cost follows that size.
+/// Persisted as an integer under the INI key MetalFXQuality; append, never renumber.
+enum class GSMetalFXQuality : u8
+{
+	Sharpest, ///< 100% per side.
+	Balanced, ///< 85%.
+	Coolest,  ///< 70%.
+	MaxCount
+};
+
 /// Generates larger copies of game textures on the CPU, in the background, and feeds them to the
 /// renderer the way a texture pack would. Persisted as an integer under the INI key
-/// TextureUpscale (the first key was TextureUpscaleMode, whose values meant something else, so
-/// it is not read); append, never renumber.
+/// TextureUpscale; append, never renumber.
 enum class GSTextureUpscaleMode : u8
 {
 	Off,
@@ -743,6 +764,9 @@ struct TraceLogFilters
 //
 struct Pcsx2Config
 {
+	// Hosts with less RAM than this keep the smaller GIF path 2/3 buffers.
+	static constexpr u64 LOW_MEMORY_HOST_BYTES = 2ull << 30;
+
 	struct ProfilerOptions
 	{
 		BITFIELD32()
@@ -815,12 +839,10 @@ struct Pcsx2Config
 			EnableVUAot : 1;
 		BITFIELD_END
 
-		// Whether the on-disk VU program cache runs: EnableVUProgramCache, or
-		// EnableVUAot (owner decision 2026-10-15: vu-aot is bound to the cache,
-		// there is no separate switch). Every reader of the cache setting goes
-		// through this. Both bits are part of the CPU options, so changing
-		// either one resets the VU recompilers (VMManager::CheckForCPUConfigChanges),
-		// and the reset re-reads this.
+		// Whether the on-disk VU program cache runs: EnableVUProgramCache, or EnableVUAot
+		// (vu-aot is bound to the cache; there is no separate switch). Read the cache
+		// setting through this. Both bits are CPU options, so changing either resets the
+		// VU recompilers (VMManager::CheckForCPUConfigChanges), which re-reads this.
 		bool UseVUProgramCache() const { return EnableVUProgramCache || EnableVUAot; }
 
 		RecompilerOptions();
@@ -887,6 +909,11 @@ struct Pcsx2Config
 		static constexpr FMVAspectRatioSwitchType DEFAULT_FMV_ASPECT_RATIO = FMVAspectRatioSwitchType::Off;
 		static constexpr GSCASMode DEFAULT_CAS_MODE = GSCASMode::Disabled;
 		static constexpr GSUpscaler DEFAULT_UPSCALER = GSUpscaler::Off;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+		static constexpr GSMetalFXQuality DEFAULT_METALFX_QUALITY = GSMetalFXQuality::Balanced;
+#else
+		static constexpr GSMetalFXQuality DEFAULT_METALFX_QUALITY = GSMetalFXQuality::Sharpest;
+#endif
 
 		static constexpr float DEFAULT_UPSCALE_MULTIPLIER = 1.0f;
 		static constexpr AccBlendLevel DEFAULT_BLENDING_ACCURACY = AccBlendLevel::Basic;
@@ -917,6 +944,9 @@ struct Pcsx2Config
 					ExtendedUpscalingMultipliers : 1,
 					PCRTCAntiBlur : 1,
 					DisableInterlaceOffset : 1,
+					// Automatic deinterlacing runs the comb pass (shader mode 4) while a movie plays in
+					// frame mode (see SelectGSInterlaceMode). Off by default; frontends opt in.
+					MovieCombDeinterlace : 1,
 					PCRTCOffsets : 1,
 					PCRTCOverscan : 1,
 					IntegerScaling : 1,
@@ -933,6 +963,10 @@ struct Pcsx2Config
 					// not free, so never leave it on for one arm of an A/B.
 					DumpDrawLog : 1,
 					UseBlitSwapChain : 1,
+					// Create the swap chain in the window's orientation and leave the screen's rotation
+					// to the compositor, as before pre-rotation. For surfaces that report a rotation
+					// they do not undo (issue #890).
+					DisableSwapChainPreRotation : 1,
 					DisableShaderCache : 1,
 					// Record the TFX pipelines each game uses and build them on worker threads
 					// when the game starts, ahead of their first draw. Needs the shader cache.
@@ -1064,6 +1098,7 @@ struct Pcsx2Config
 		GSHardwareDownloadMode HWDownloadMode = GSHardwareDownloadMode::Enabled;
 		GSCASMode CASMode = DEFAULT_CAS_MODE;
 		GSUpscaler Upscaler = DEFAULT_UPSCALER;
+		GSMetalFXQuality MetalFXQuality = DEFAULT_METALFX_QUALITY;
 		u8 Dithering = 2;
 		u8 MaxAnisotropy = 0;
 		u8 TVShader = 0;
@@ -1089,9 +1124,11 @@ struct Pcsx2Config
 		TriFiltering TriFilter = DEFAULT_TRILINEAR_FILTERING_MODE;
 		s8 OverrideTextureBarriers = -1;
 		GSDepthFeedbackMode DepthFeedbackMode = GSDepthFeedbackMode::Auto;
-		/// GS multi-threading: a front thread parses GIF data while a back thread draws. The setting,
-		/// as the user or the game database asked for it; stored as the integer "GSBackThreadMode",
-		/// where 0 is off and any other value on (older builds wrote 3).
+		/// GS multi-threading: a front thread parses GIF data while a back thread draws. The player's
+		/// choice, stored as "GSSplitChoice".
+		ThreadSetting SplitChoice = ThreadSetting::Auto;
+		/// Whether this VM asks for the split. Not loaded or saved: Placement::ResolveStructure sets it
+		/// from SplitChoice, the game database and the thread placement at every settings load.
 		bool BackThread = false;
 		/// What BackThread resolved to for the open renderer (GSBackThreadPolicy.h). Derived, not
 		/// loaded or saved, and not compared -- set by OpenGSRenderer on GSConfig only, and read by
@@ -1103,6 +1140,8 @@ struct Pcsx2Config
 		// and it's a no-op on renderers/builds without a librashader backend.
 		bool ShaderChainEnabled = false;
 		std::string ShaderChainPreset;
+		// The share of full size, in percent, the chain runs at (GSDevice::ApplyShaderChain).
+		int ShaderChainScale = 100;
 
 		// LSFG — Lossless Scaling frame generation, inserted into the Vulkan present path.
 		// Off unless the user both enables it AND supplies their own Lossless.dll: the
@@ -1417,17 +1456,26 @@ struct Pcsx2Config
 			IntcStat : 1, // tells Pcsx2 to fast-forward through intc_stat waits.
 			WaitLoop : 1, // enables constant loop detection and fast-forwarding
 			vuFlagHack : 1, // microVU specific flag hack
-			vuThread : 1, // Enable Threaded VU1
+			vuThread : 1, // The VU1 thread runs (set by Placement::ResolveStructure, not loaded)
 			vu1Instant : 1, // Enable Instant VU1 (Without MTVU only)
 			// JIT code tests vuThread by its bit position in this word (microVU-arm64.cpp), so the
 			// flags below stay after every older one.
-			iopThread : 1, // Run the IOP on its own thread (IopThread::ResolveMode decides whether it can)
+			iopThread : 1, // The IOP thread is asked for (set by Placement::ResolveStructure, not loaded; IopThread::ResolveMode decides whether it can run)
 			iopThreadLockstep : 1, // With iopThread: strict turns with the EE instead of concurrent. Testing only, no UI.
 			// Let the governor lower the EE cycle rate below EECycleRate, by up to two
 			// steps, when the host cannot hold the frame deadline. Never above it, and
 			// never written back — EECycleRate stays the player's baseline.
-			DynamicEECycleRate : 1;
+			DynamicEECycleRate : 1,
+			// With iopThread: EE-started SIF0/SIF1 DMA does not hold the IOP. The EE posts the pump as an item stamped
+			// with its cycle, and the IOP runs it when its own clock reaches the stamp (IopThread::DeferSifPump). INI
+			// only, no UI, experimental. After DynamicEECycleRate so that no existing bit moves.
+			iopThreadDeferSif : 1;
 		BITFIELD_END
+
+		// The player's choices for the VU1 and IOP threads ("VU1ThreadChoice", "IOPThreadChoice"). Not compared: what
+		// they resolve to is vuThread and iopThread above.
+		ThreadSetting VU1ThreadChoice = ThreadSetting::Auto;
+		ThreadSetting IOPThreadChoice = ThreadSetting::Auto;
 
 		s8 EECycleRate; // EE cycle rate selector (1.0, 1.5, 2.0)
 		u8 EECycleSkip; // EE Cycle skip factor (0, 1, 2, or 3)
@@ -1437,13 +1485,10 @@ struct Pcsx2Config
 		int iopThreadLag;
 
 		// Development trace for the governor: one CSV row per sampling window, written
-		// to this path. Empty means no trace, which is the shipped state.
+		// to this path. Empty means no trace.
 		//
-		// ⚠️ Deliberately outside operator==, so CheckForCPUConfigChanges() cannot see
-		// it. Where a trace file goes has nothing to do with generated code, and that
-		// comparison is what decides whether the EE and microVU code caches are thrown
-		// away — turning the trace on mid-session must not cost a recompile of
-		// everything, or the first windows it records are measuring the reset.
+		// ⚠️ Deliberately outside operator==: CheckForCPUConfigChanges() must not see it,
+		// or turning the trace on mid-session would discard the EE and microVU code caches.
 		std::string DynamicEECycleRateTrace;
 
 		SpeedhackOptions();
@@ -1454,8 +1499,7 @@ struct Pcsx2Config
 
 		/// RetroAchievements hardcore mode. Overclocking stays allowed; underclocking
 		/// does not, because it slows the game down and makes it easier. That rules out
-		/// cycle skip and the dynamic governor outright — the governor exists to
-		/// underclock, and it does it without being asked.
+		/// cycle skip and the dynamic governor, which underclocks on its own.
 		void ClampForHardcoreMode();
 
 		bool operator==(const SpeedhackOptions& right) const;
@@ -1632,6 +1676,7 @@ struct Pcsx2Config
 			EncoreMode : 1,
 			SpectatorMode : 1,
 			UnofficialTestMode : 1,
+			BonusSets : 1,
 			Notifications : 1,
 			LeaderboardNotifications : 1,
 			SoundEffects : 1,
@@ -1685,8 +1730,6 @@ struct Pcsx2Config
 		EnableNoInterlacingPatches : 1,
 		EnableFastBoot : 1,
 		EnableFastBootFastForward : 1,
-		EnableThreadPinning : 1,
-		EnablePrimeCorePlacement : 1, // GS multi-threading on a part with one prime core: the busiest thread gets it alone
 		// TODO - Vaser - where are these settings exposed in the Qt UI?
 		EnableRecordingTools : 1,
 		EnableGameFixes : 1, // enables automatic game fixes
@@ -1759,17 +1802,14 @@ struct Pcsx2Config
 	float CurrentCustomAspectRatio = 0.f;
 	bool IsPortableMode = false;
 
-	// Where the resolved EE cycle rate came from, which is not something the resolved
-	// integer can answer: the same -1 can be the global default, a game database entry,
-	// or a key the player wrote for this game, and only the first of those is a value
-	// nobody has staked a compatibility claim on. Comparing the final value against the
-	// global one gets this wrong every time the two happen to agree.
+	// Where the resolved EE cycle rate came from; the resolved integer cannot say. The same
+	// -1 can be the global default, a game database entry, or a key the player wrote for
+	// this game, and only the first is not a compatibility claim. The dynamic governor may
+	// only move a rate nobody claimed.
 	//
-	// The dynamic governor is the consumer: it may only move a rate nobody claimed.
-	//
-	// Re-derived on every settings apply and never loaded, saved or copied — see the
-	// deliberate absence from CopyRuntimeConfig(), which would otherwise carry a stale
-	// answer across the config rebuild that ApplySettings() does.
+	// Re-derived on every settings apply; never loaded, saved or copied. It is left out of
+	// CopyRuntimeConfig() on purpose, since ApplySettings() rebuilds the config and a copy
+	// would be stale.
 	bool GameDBSetEECycleRate = false;
 	bool PerGameClaimsEECycleRate = false;
 	bool PerGameClaimsDynamicEECycleRate = false;

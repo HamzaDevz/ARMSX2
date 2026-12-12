@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "EECycleRateSampler.h"
+#include "AutoTune/AutoTuneApplier.h"
+#include "Placement/PlacementRuntime.h"
 
 #include "BuildVersion.h"
 #include "Config.h"
@@ -26,22 +28,22 @@
 namespace
 {
 	// Whether the blocking sites should time themselves at all: the governor is sampling, or a
-	// tally is requested. Read from the MTVU thread as well as the CPU thread, because MTVU
-	// reaches MTGS::WaitGS and the ring-full stall on its own; relaxed, because a window either
-	// side of the flag moving is a window the lifecycle reset that moved it has already thrown
-	// away.
+	// tally is requested. Read from any thread that reaches a timed wait, not only the CPU
+	// thread; relaxed, because a window either side of the flag moving is a window the lifecycle
+	// reset that moved it has already thrown away.
 	std::atomic<bool> s_measuring_waits{false};
 
-	// A consumer other than the governor (auto-tune) wants the totals in s_tally. CPU-thread owned.
+	// Consumers other than the governor (auto-tune, the placement controller) that want the totals in s_tally, one bit
+	// each (TallyClient), and whether any does. CPU-thread owned.
+	u8 s_tally_clients = 0;
 	bool s_tally_requested = false;
 
 	// Running totals for EECycleRateSampler::GetTally(). CPU-thread owned: BeginWait() hands out
 	// a start only to the CPU thread, so only the CPU thread reaches the wait accumulation.
 	EECycleRateTally s_tally;
 
-	// Charged to the frame in progress and read out at the frame boundary. CPU-thread
-	// owned: BeginWait() hands out a start only to the CPU thread, so only the CPU thread
-	// can reach the accumulate.
+	// Charged to the frame in progress and read out at the frame boundary. CPU-thread owned,
+	// for the same reason as s_tally.
 	u64 s_frame_gs_wait_ticks = 0;
 	u64 s_frame_vu1_wait_ticks = 0;
 
@@ -55,7 +57,7 @@ namespace
 		s_frame.Clear();
 	}
 
-	// --- window state, all CPU-thread owned --------------------------------------------
+	// The window state below is CPU-thread owned.
 
 	// Sampling at all. One predictable branch at the top of the per-frame entry point, so
 	// a build with the governor off pays a load and a not-taken branch per frame.
@@ -76,18 +78,17 @@ namespace
 	u64 s_window_target_ticks = 0;
 	bool s_window_invalid = false;
 	u64 s_window_cpu_time = 0;
+	// When the window began, on the frame clock, for its speed.
+	u64 s_window_wall_start = 0;
 
 	// GetTickFrequency() and the window length in its units, resolved once at VM start
 	// rather than per frame.
 	u64 s_tick_frequency = 0;
 	u64 s_window_close_ticks = 0;
 
-	// --- shadow mode and the development trace ------------------------------------------
-
-	// The controller runs and its decisions are recorded, but nothing is applied. This is
-	// what the trace is for: it says what the governor would have done to a run whose
-	// timing it did not change, which is the only way to judge a classifier against a
-	// fixed-rate A/B of the same scene.
+	// Shadow mode: the controller runs and its decisions are traced, but nothing is applied.
+	// The trace then shows what the governor would have done to a run whose timing it did
+	// not change, which allows comparing it against a fixed-rate A/B of the same scene.
 	bool s_shadow = false;
 
 	std::FILE* s_trace = nullptr;
@@ -105,16 +106,14 @@ namespace
 	bool s_ran_this_session = false;
 
 	// Transitions and ineffective verdicts for the whole session. The controller's own
-	// counters cannot answer this: they are per-run, and every lifecycle reset zeroes them
-	// - including the pause that precedes a shutdown, which is why the session line used to
-	// report zero of both however busy the run had been. The trace's per-window columns
-	// still come from the controller, because there they mean the run they are in.
+	// counters are per-run and every lifecycle reset zeroes them (including the pause that
+	// precedes a shutdown), so they cannot give session totals. The trace's per-window columns
+	// still come from the controller, because there they describe the run they are in.
 	u32 s_session_transitions = 0;
 	u32 s_session_ineffective = 0;
 
-	// Take the controller's counters into the session totals. Every caller is about to make
-	// them unreachable - a reset zeroes them, and at shutdown the session is over - so
-	// nothing is counted twice.
+	// Adds the controller's counters to the session totals. Every caller is about to lose them
+	// (a reset zeroes them, shutdown ends the session), so nothing is counted twice.
 	void FoldControllerCountsIntoSession()
 	{
 		const EECycleRateController::Snapshot snap = s_controller.GetSnapshot();
@@ -122,7 +121,6 @@ namespace
 		s_session_ineffective += snap.ineffective_count;
 	}
 
-	// The latest closed window, for EECycleRateSampler::GetLastWindow(). CPU-thread owned.
 	EECycleRateSampler::LastWindow s_last_window;
 	bool s_have_last_window = false;
 	u32 s_window_serial = 0;
@@ -199,10 +197,10 @@ namespace
 			static_cast<int>(EECycleRate::GetFloor()));
 		std::fprintf(s_trace,
 			"# policy window_s=%.3f warmup_s=%.3f cooldown_s=%.3f overload_p90=%.3f overload_late=%.3f "
-			"min_own=%.3f max_blocked=%.3f down_dwell=%u headroom_p90=%.3f up_dwell=%u "
+			"min_own=%.3f max_blocked=%.3f slow_speed=%.3f down_dwell=%u upshift_p90=%.3f up_dwell=%u backoff_cap=%u "
 			"eff_margin=%.3f eff_windows=%u ineffective_hold_s=%.3f max_steps_down=%u\n",
 			p.window_seconds, p.warmup_seconds, p.cooldown_seconds, p.overload_p90, p.overload_late,
-			p.min_own_time, p.max_blocked, p.downshift_dwell, p.headroom_p90, p.upshift_dwell,
+			p.min_own_time, p.max_blocked, p.slow_speed, p.downshift_dwell, p.upshift_p90, p.upshift_dwell, p.backoff_cap,
 			p.effectiveness_margin, p.effectiveness_windows, p.ineffective_hold_seconds, p.max_steps_down);
 		// The first twelve columns are the replay contract the controller's CSV fixture reads;
 		// everything after them is diagnostics it ignores. Do not reorder the first twelve.
@@ -235,8 +233,7 @@ namespace
 		if (path.empty() || s_trace)
 			return;
 
-		// Append: a scene is usually captured over several runs, and a run that silently
-		// truncated the one before it is a lost afternoon.
+		// Append rather than truncate: a scene is usually captured over several runs.
 		s_trace = FileSystem::OpenCFile(path.c_str(), "ab");
 		s_trace_header_written = false;
 		s_trace_game_written = false;
@@ -279,6 +276,7 @@ namespace
 		s_window_invalid = false;
 		ClearFrameInProgress();
 		s_window_cpu_time = PerformanceMetrics::GetCPUThreadCPUTime();
+		s_window_wall_start = GetCPUTicks();
 	}
 
 	// Decides whether the sampler runs, from the eligibility answer for right now. Only
@@ -296,11 +294,9 @@ namespace
 		s_measuring_waits.store(s_active || s_tally_requested, std::memory_order_relaxed);
 	}
 
-	// The session summary's raw material. Time is charged to the selector the window
-	// actually ran at, which is why the caller passes it in rather than letting this read
-	// the live one: by the time this is called the window's own decision may already have
-	// moved the selector, and charging the window to the rate that replaced it would put
-	// the cost of a slow scene against the step taken to answer it.
+	// The session summary's raw material. Time is charged to the selector the window actually
+	// ran at, so the caller passes it in rather than this reading the live one: the window's
+	// own decision may already have moved the selector.
 	void AccountWindow(const EECycleRateWindowSample& sample, s8 effective_during_window)
 	{
 		s_windows_seen++;
@@ -351,7 +347,6 @@ namespace
 		gs_wait_seconds *= to_seconds;
 		vu1_wait_seconds *= to_seconds;
 
-		// Columns 1-12 are the replay contract; everything after is diagnostics.
 		std::fprintf(s_trace,
 			"%d,%u,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%s,"
 			"%u,%d,%.6f,%.6f,%.6f,%s,%d,%d,%d,%u,%u,%.3f,%.3f,%u,%u,%d,%d,%u,%u,%u,%u,%u,%s,%s\n",
@@ -365,15 +360,13 @@ namespace
 			snap.ineffective_count, applied ? 1 : 0, s_shadow ? 1 : 0, gen.ee, gen.iop, gen.vu0, gen.vu1, gen.vif,
 			CsvSafe(why.enabled).c_str(), CsvSafe(why.eligible).c_str());
 
-		// Per window, not per session: a trace whose tail is missing because the run was
-		// killed is exactly the trace of the run worth looking at.
+		// Flushed per window so the trace survives a killed run.
 		std::fflush(s_trace);
 	}
 
-	// Deliberately not inlined into OnFrameThrottled(). It is a big function - the window
-	// arithmetic, an eligibility resolution, a trace row - and inlined it forces its whole
-	// register save and its 576-byte stack frame onto the per-frame path, which runs it
-	// thirty times for every once this does.
+	// Not inlined into OnSegmentThrottled(). It is large (window arithmetic, eligibility
+	// resolution, a trace row), and inlined it would put its register saves and stack frame on
+	// the per-frame path, which runs about thirty times for each call of this.
 	__noinline void CloseWindow()
 	{
 		EECycleRateSampler::WindowInputs in;
@@ -383,6 +376,7 @@ namespace
 		in.cpu_time_delta = PerformanceMetrics::GetCPUThreadCPUTime() - s_window_cpu_time;
 		in.cpu_time_frequency = Threading::GetThreadTicksPerSecond();
 		in.invalidated = s_window_invalid;
+		in.wall_ticks = GetCPUTicks() - s_window_wall_start;
 
 		const EECycleRateWindowSample sample = EECycleRateSampler::BuildWindowSample(in);
 
@@ -393,21 +387,19 @@ namespace
 		EECycleRate::EligibilityReasons why;
 		const EECycleRateEligibility eligibility = EECycleRate::ResolveEligibility(EECycleRate::ReadEligibilityInputs(), &why);
 
-		// Shadow mode answers "what would the governor have done to this run", so the
-		// controller has to be told the switch is on - fed the real answer it would sit in
-		// Disabled and classify nothing, which is the opposite of observing. The suspension
-		// half is left alone: turbo and hardcore really do suspend it, and a shadow run
-		// should show that happening.
-		//
-		// The trace records what the controller was fed rather than what the settings say,
-		// because the twelve replay columns have to reproduce the decision column. The
-		// header's mode= says which run it was.
+		// Shadow mode: the controller has to be told the switch is on, or it sits in Disabled
+		// and classifies nothing. Suspensions (turbo, hardcore) are left alone so a shadow run
+		// still shows them. The trace records what the controller was fed, because the twelve
+		// replay columns have to reproduce the decision column; the header's mode= says which
+		// kind of run it was.
 		EECycleRateEligibility fed = eligibility;
+		// The governor is the last resort: the thread placement controller and auto-tune first.
+		fed.trial_in_flight = Placement::ControllerBusy() || AutoTune::TrialInFlight();
+		fed.others_first = !Placement::DoneTrying() || !AutoTune::LeavesTheRateToTheGovernor();
 		if (s_shadow)
 		{
 			fed.enabled = true;
-			// ...and the reason column says so, rather than leaving the row claiming the
-			// governor is enabled next to a reason explaining that it is off.
+			// Keep the reason column consistent with that.
 			why.enabled = "shadow mode: the switch is off and the controller is told it is on";
 		}
 
@@ -427,7 +419,8 @@ namespace
 					break;
 
 				case EECycleRateDecision::RestoreBaseline:
-					applied = EECycleRate::ApplyEffective(EECycleRate::GetConfigured(), "the governor is no longer eligible");
+					applied = EECycleRate::ApplyEffective(EECycleRate::GetConfigured(),
+						fed.others_first ? "thread placement and auto-tune go first" : "the governor is no longer eligible");
 					break;
 
 				case EECycleRateDecision::None:
@@ -471,8 +464,7 @@ EECycleRateWindowSample EECycleRateSampler::BuildWindowSample(const WindowInputs
 	if (in.frames == nullptr || in.frame_count == 0 || in.frame_count > kMaxWindowFrames || in.tick_frequency == 0)
 		return out; // valid stays false
 
-	// Per-frame ratios for the percentile, and running sums for everything else. One pass,
-	// because the window is at most kMaxWindowFrames long and this runs twice a second.
+	// Per-frame ratios for the percentile, and running sums for everything else.
 	float ratios[kMaxWindowFrames];
 	u32 ratio_count = 0;
 	u32 late_frames = 0;
@@ -512,15 +504,15 @@ EECycleRateWindowSample EECycleRateSampler::BuildWindowSample(const WindowInputs
 
 	out.target_seconds = target_ticks / static_cast<double>(in.tick_frequency);
 	out.late_ratio = SafeRatio(static_cast<double>(late_frames), static_cast<double>(in.frame_count));
+	out.speed_ratio = in.wall_ticks ? SafeRatio(static_cast<double>(target_ticks), static_cast<double>(in.wall_ticks)) : 0.0f;
 	out.own_time_ratio = SafeRatio(own_ticks, target_ticks);
 	out.blocked_ratio = SafeRatio(blocked_ticks, active_ticks);
 	out.gs_wait_ratio = SafeRatio(gs_wait_ticks, active_ticks);
 	out.vu1_wait_ratio = SafeRatio(vu1_wait_ticks, active_ticks);
 
-	// The CPU-time cross-check is optional: a platform or a harness that cannot read the
-	// thread's CPU time reports zero rather than invalidating the window, because nothing
-	// in the policy gates on it - it is there to be read in a trace when a downshift looks
-	// wrong.
+	// The CPU-time cross-check is optional: a platform or harness that cannot read the
+	// thread's CPU time reports zero rather than invalidating the window. No policy rule
+	// gates on it; it is for reading in a trace when a downshift looks wrong.
 	if (in.cpu_time_frequency != 0)
 	{
 		const double cpu_seconds = static_cast<double>(in.cpu_time_delta) / static_cast<double>(in.cpu_time_frequency);
@@ -564,12 +556,14 @@ void EECycleRateSampler::EndVU1Wait(u64 begin_ticks)
 	s_tally.NoteVU1Wait(begin_ticks, now);
 }
 
-void EECycleRateSampler::RequestTally(bool wanted)
+void EECycleRateSampler::RequestTally(TallyClient client, bool wanted)
 {
-	if (s_tally_requested == wanted)
+	const u8 bit = static_cast<u8>(client);
+	s_tally_clients = wanted ? (s_tally_clients | bit) : (s_tally_clients & ~bit);
+	if (s_tally_requested == (s_tally_clients != 0))
 		return;
 
-	s_tally_requested = wanted;
+	s_tally_requested = s_tally_clients != 0;
 	s_measuring_waits.store(s_active || s_tally_requested, std::memory_order_relaxed);
 
 	// What the frame in progress holds was gathered while nothing wanted it, or is about to
@@ -658,26 +652,42 @@ void EECycleRateSampler::OnVMShutdown()
 	StartWindow();
 }
 
+namespace
+{
+	void LifecycleReset(const char* reason, bool keep_backoff)
+	{
+		if (!s_vm_started)
+			return;
+
+		// Give the player's rate back first. This is also the path an eligibility loss takes
+		// when it stops Throttle() from sampling at all - the limiter going unlimited means no
+		// window ever closes, so the controller's own RestoreBaseline would never be asked for.
+		// ApplyEffective is a no-op, with no cache reset, when we are already at the baseline.
+		EECycleRate::ApplyEffective(EECycleRate::GetConfigured(), reason);
+
+		const EECycleRateEligibility eligibility = EECycleRate::ResolveEligibility();
+		RefreshActivation(eligibility);
+
+		FoldControllerCountsIntoSession();
+		if (keep_backoff)
+			s_controller.Restart(eligibility.baseline);
+		else
+			s_controller.Reset(eligibility.baseline);
+		s_have_last_window = false;
+		PublishOverlay();
+		StartWindow();
+		TraceLifecycle(reason);
+	}
+} // namespace
+
 void EECycleRateSampler::OnLifecycleReset(const char* reason)
 {
-	if (!s_vm_started)
-		return;
+	LifecycleReset(reason, false);
+}
 
-	// Give the player's rate back first. This is also the path an eligibility loss takes
-	// when it stops Throttle() from sampling at all - the limiter going unlimited means no
-	// window ever closes, so the controller's own RestoreBaseline would never be asked for.
-	// ApplyEffective is a no-op, with no cache reset, when we are already at the baseline.
-	EECycleRate::ApplyEffective(EECycleRate::GetConfigured(), reason);
-
-	const EECycleRateEligibility eligibility = EECycleRate::ResolveEligibility();
-	RefreshActivation(eligibility);
-
-	FoldControllerCountsIntoSession();
-	s_controller.Reset(eligibility.baseline);
-	s_have_last_window = false;
-	PublishOverlay();
-	StartWindow();
-	TraceLifecycle(reason);
+void EECycleRateSampler::OnPauseChanged(bool paused)
+{
+	LifecycleReset(paused ? "paused" : "resumed", true);
 }
 
 bool EECycleRateSampler::GetLastWindow(LastWindow* out)
@@ -699,8 +709,7 @@ void EECycleRateSampler::OnSegmentThrottled(u64 segment_ticks, u64 target_ticks,
 		return;
 
 	// Every paced frame goes into the tally, measurable or not: a frame with a missing segment
-	// has no known length, but it still ended at the limiter and is one of the frames the speed
-	// is made of.
+	// has no known length, but it still ended at the limiter.
 	s_tally.NoteFrame(s_frame);
 
 	if (!s_active)
@@ -729,9 +738,8 @@ void EECycleRateSampler::OnSegmentThrottled(u64 segment_ticks, u64 target_ticks,
 
 	ClearFrameInProgress();
 
-	// The array bound is the second close condition, not a drop condition: a limiter target
-	// short enough to fit more than kMaxWindowFrames into the window closes it early, and
-	// the sample still describes exactly the frames it counted.
+	// The array bound is a second close condition: a limiter target short enough to fit more
+	// than kMaxWindowFrames into the window closes it early instead of dropping frames.
 	if (s_window_target_ticks >= s_window_close_ticks || s_frame_count >= kMaxWindowFrames)
 		CloseWindow();
 }

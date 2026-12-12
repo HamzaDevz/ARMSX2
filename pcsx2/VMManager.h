@@ -17,11 +17,6 @@
 
 enum class CDVD_SourceType : uint8_t;
 
-namespace IopThread
-{
-	struct PrimeLoad;
-}
-
 namespace Threading
 {
 	class ThreadHandle;
@@ -46,6 +41,13 @@ struct VMBootParameters
 	std::optional<s32> state_index;
 	std::optional<CDVD_SourceType> source_type;
 
+	/// For a boot with the tray empty (source_type NoDisc) that loads a savestate of a game whose disc is
+	/// not at hand: the serial and disc CRC to run the game under. GameDB fixes, the game's settings file
+	/// and the patches all key off them, as they would off the disc. The savestate supplies the ELF CRC.
+	/// An empty serial leaves the BIOS's own, which is what a boot with no disc normally runs under.
+	std::string no_disc_serial;
+	u32 no_disc_crc = 0;
+
 	std::optional<bool> fast_boot;
 	std::optional<bool> fullscreen;
 	std::optional<bool> start_turbo;
@@ -69,7 +71,12 @@ enum class VMBootResult
 	/// The boot failed because the user needs to be prompted to disable
 	/// hardcore mode. If the user agrees, VMManager::Initialize should be
 	/// called again with disable_achievements_hardcore_mode set to true.
-	PromptDisableHardcoreMode
+	PromptDisableHardcoreMode,
+	/// As StartupFailure: no BIOS is configured, or the configured one is
+	/// gone, and the BIOS folder has none to use instead.
+	BIOSNotFound,
+	/// As StartupFailure: the BIOS file was found but cannot be used.
+	BIOSNotUsable,
 };
 
 /// Callback used to restart the VM boot process after the user has consented
@@ -86,6 +93,9 @@ using VMBootDoneCallback = std::function<void(VMBootResult result, const Error& 
 
 namespace VMManager
 {
+	/// Whether a change of the CPU settings from `old_config` to `new_config` throws the recompilers' code away.
+	bool CpuChangeResetsCodeCaches(const Pcsx2Config& old_config, const Pcsx2Config& new_config);
+
 	/// The number of usable save state slots.
 	static constexpr s32 NUM_SAVE_STATE_SLOTS = 10;
 	static constexpr u32 EMULATION_ONLY_RELEASE_PATCHES = (1u << 0);
@@ -273,7 +283,6 @@ namespace VMManager
 	/// Runs the virtual machine for the specified number of video frames, and then automatically pauses.
 	void FrameAdvance(u32 num_frames = 1);
 
-	/// Returns true while a frame-advance request still has frames left to run.
 	bool IsFrameAdvancing();
 
 	/// Changes the disc in the virtual CD/DVD drive. Passing an empty will remove any current disc.
@@ -347,6 +356,33 @@ namespace VMManager
 		/// Checks settings version. Call once on startup. If it returns false, you should prompt the user to reset.
 		bool CheckSettingsVersion();
 
+		/// Moves a settings file that was written before a default changed to the new default, once. Call on startup,
+		/// after the file has been loaded or defaulted and CheckSettingsVersion() has passed. A file made by
+		/// SetDefaultSettings() is already marked and is left alone. Returns true when it changed the file, which
+		/// includes marking it, so the caller saves it; false when this file was moved before.
+		///
+		/// What it moves, each with a mark of its own in [UI] so one can run without the other:
+		///  - iopThreadLag = 24576, the old default, becomes IopThread::kDefaultSettingLag. A file made while that was
+		///    the default holds it, and a game the game database turns the IOP thread on for runs with the global lag,
+		///    so a stale 24576 would keep costing it. A key the file does not have is not created, since a missing key
+		///    already loads as the new default, and any other lag stays as it is.
+		///  - the on/off keys vuThread, iopThread and GSBackThreadMode, which the three-way VU1ThreadChoice,
+		///    IOPThreadChoice and GSSplitChoice replaced, are deleted. Their values are not carried over: most were
+		///    written by a default, and a value nobody chose must not leave the thread forced. All three start at Auto.
+		/// After a mark is set the user's own choice for that setting stays.
+		///
+		/// This is for frontends that keep the settings in an ini file (Qt, the SDL handheld frontend). The Android app
+		/// keeps its own copy of the settings and moves it itself (ConfigStore.migrateIopThreadLag).
+		bool MigrateSettings(SettingsInterface& bsi);
+
+		/// Turns the on/off keys vuThread, iopThread and GSBackThreadMode in a game's own settings file into the
+		/// three-way VU1ThreadChoice, IOPThreadChoice and GSSplitChoice: an old on becomes On, an old off Off. A game's
+		/// file holds a key only where the player set it, so unlike the base file's these are choices. A value the
+		/// file's auto-tune record says auto-tune wrote is not the player's: the file's value from before auto-tune is
+		/// used, and none when it had none. A choice key the file already has stays. The old keys are deleted, so this
+		/// runs once per file. Returns true when it changed the file, so the caller saves it.
+		bool MigrateGameSettings(SettingsInterface& gsi);
+
 		/// Loads early settings. Call once on startup.
 		void LoadStartupSettings();
 
@@ -368,11 +404,6 @@ namespace VMManager
 		/// (or Host::RunOnGSThread(), which chains through it). Returns true when no CPU thread is
 		/// registered, so startup/teardown and CPU-thread-less test harnesses stay unencumbered.
 		bool IsOnCPUThread();
-
-		/// Android: affinity mask of the performance ("big") CPU cluster hosting the
-		/// EE/VU/GS threads, so adjacent helper threads (e.g. the Oboe audio callback)
-		/// can pin onto the same cluster. Returns 0 when pinning is off / unresolved.
-		u64 GetPerformanceClusterAffinityMask();
 
 		/// Resets any state for hotkey-related VMs, called on VM startup.
 		void ResetVMHotkeyState();
@@ -407,47 +438,16 @@ namespace VMManager
 		/// Resets/clears all execution/code caches.
 		void ClearCPUExecutionCaches();
 
-		/// Called by the GS back thread (GS multi-threading) on itself when it starts, and with
-		/// nullptr just before it exits. Applies the placement SetEmuThreadAffinities chose for it,
-		/// and lets later placement changes reach it. Returns the mask applied; 0 = any processor.
-		u64 RegisterGSBackThread(const Threading::ThreadHandle* handle);
-
-		/// Overrides the GS back thread's placement until affinities are next applied; 0 = any
-		/// processor. For measurement tools.
-		void SetGSBackThreadAffinity(u64 mask);
-
-		/// Re-derives the GS back thread's placement from where the MTGS thread is allowed to run
-		/// now, for tools that move the MTGS thread themselves. Returns the mask applied.
-		u64 PlaceGSBackThreadNearGSThread();
-
-		/// Whether the placement the GS back thread would get now, given where the MTGS, EE, VU and IOP threads
-		/// are pinned, includes a processor one of them is pinned to. False when the threads are not pinned (the
-		/// scheduler decides, and there is nothing to say) and on platforms with no placement.
-		bool GSBackThreadWouldShareBusyCore();
-
-		/// Called about twice a second from the GS thread with each emulation thread's share of a processor over the
-		/// last window. While the GS back thread runs and the placement left the threads to the scheduler, the busiest
-		/// thread gets the prime core alone (see the prime core block in VMManager.cpp). A no-op everywhere else.
-		void UpdatePrimeCorePlacement(const IopThread::PrimeLoad& load);
-
-		/// For a host that places the threads itself (pcsx2-gsrunner -gspin / -gsbackpin): the arbiter steps aside.
-		void DisablePrimeCorePlacement();
-
-		/// Returns a list of processors in the system, suitable for pinning for the software renderer.
-		const std::vector<u32>& GetSoftwareRendererProcessorList();
-
 		/// The performance cores: every processor of at least 0.75 of the fastest one's capacity
 		/// (IopThread::PerformanceMask), one bit per processor number. 0 when the cores cannot be told apart or
 		/// there is no source for it on this platform (everything but Linux and Android).
 		u64 GetPerformanceCoreMask();
 
-		/// How many of them there are. The IOP thread's ResolveMode wants it (design 10.2).
+		/// How many of them there are.
 		u32 GetPerformanceCoreCount();
 
-		/// Whether this host can run the GS back thread beside the EE, VU1 and GS front threads: at least four performance-tier
-		/// processors (five when the IOP thread is asked for) and a slower tier beside them. False where the cores cannot be
-		/// told apart (no capacity source).
-		bool CanSplitGS();
+		/// Whether the VU1 thread starts on under Auto: three or more cores, of any speed.
+		bool VU1ThreadDefaultForHost();
 
 		/// Diagnostic (OSD): where the EE/VU/GS threads, and the IOP thread while it runs, are actually
 		/// running (current core + affinity mask) plus the cpuinfo cluster/frequency topology. Used to see whether the
@@ -456,7 +456,6 @@ namespace VMManager
 
 		const std::string& GetELFOverride();
 		bool IsExecutionInterrupted();
-		/// True while FrameAdvance() has frames left to run.
 		bool IsFrameAdvancing();
 		/// GetState() without the acquire, for the EE event test, which puts an acquire fence after it where it
 		/// relies on the value (see _cpuEventTest_Shared).

@@ -64,7 +64,31 @@ void COP2_Unknown()
 
 //****************************************************************************
 
-__fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only, bool runAhead) {
+// Runs a running VU0 for the EE cycles since its last sync, never past the
+// EE's clock. An M-bit ends a VU0 run early: it is where an interlocked
+// transfer waiting on VU0 may go on (_vu0WaitMicro). VU0 does not stop there,
+// and a sync waits on no transfer, so the sync runs VU0 on past each M-bit
+// until it reaches the EE's clock. The caller has checked that VU0 is running
+// and brought cpuRegs.cycle up to date.
+void vu0SyncThin()
+{
+	s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
+	if (runCycles < 0)
+		return;
+
+	for (;;)
+	{
+		const u64 start = VU0.cycle;
+		CpuVU0->Execute(runCycles);
+		if (!(VU0.flags & VUFLAG_MFLAGSET) || !(VU0.VI[REG_VPU_STAT].UL & 1) || VU0.cycle == start)
+			return;
+		runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
+		if (runCycles <= 0)
+			return;
+	}
+}
+
+__fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only) {
 
 	if (!(VU0.VI[REG_VPU_STAT].UL & 1)) return;
 
@@ -78,38 +102,27 @@ __fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only, bool runAhea
 	if(!EmuConfig.Cpu.Recompiler.EnableEE)
 		intUpdateCPUCycles();
 
-	u64 startcycle = cpuRegs.cycle;
-	s32 runCycles  = 0x7fffffff;
-
 	if (sync_only)
 	{
-		runCycles  = (s64)(cpuRegs.cycle - VU0.cycle);
-
-		if (runCycles < 0)
-			return;
-
-		// Run-ahead (non-interlocked COP2 sync only): dispatching a tiny VU0
-		// catch-up (e.g. 3 cycles) pays the full mVU dispatch envelope to run
-		// almost nothing. When the sync isn't interlocked it's fine to overshoot
-		// the EE by a few cycles — the next sync sees a negative delta and
-		// no-ops until the EE catches back up, so several round-trips collapse
-		// into one. Mirrors upstream CalculateMinRunCycles(delta, /*accurate*/
-		// false) (commit 6dc5087cb "VU: Run sync ahead on small blocks"); the
-		// arm64 COP2 path syncs via vu0Sync rather than ExecuteBlockJIT, so the
-		// floor lives here instead.
-		if (runAhead && runCycles < 16)
-			runCycles = 16;
+		vu0SyncThin();
+		return;
 	}
 
-	do { // Run VU until it finishes or M-Bit
-		CpuVU0->Execute(runCycles);
-	} while ((VU0.VI[REG_VPU_STAT].UL & 1)						// E-bit Termination
-	  &&	!sync_only && (!breakOnMbit || (!(VU0.flags & VUFLAG_MFLAGSET) && (s32)(cpuRegs.cycle - VU0.cycle) > 0)));	// M-bit Break
+	u64 startcycle = cpuRegs.cycle;
 
-	// Add cycles if called from EE's COP2
+	do { // Run VU until it finishes or M-Bit
+		CpuVU0->Execute(0x7fffffff);
+	} while ((VU0.VI[REG_VPU_STAT].UL & 1)						// E-bit Termination
+	  &&	(!breakOnMbit || (!(VU0.flags & VUFLAG_MFLAGSET) && (s32)(cpuRegs.cycle - VU0.cycle) > 0)));	// M-bit Break
+
+	// Add cycles if called from EE's COP2: the EE waits for the program's end,
+	// and not at all when the end is behind it. A finish that ran no sync
+	// first can find VU0 behind the EE with its program over before the EE's
+	// clock; the console never moves Count back there.
 	if (addCycles)
 	{
-		cpuRegs.cycle += (VU0.cycle - startcycle);
+		if (static_cast<s64>(VU0.cycle - startcycle) > 0)
+			cpuRegs.cycle += (VU0.cycle - startcycle);
 		CpuVU1->ExecuteBlock(0); // Catch up VU1 as it's likely fallen behind
 
 		if(VU0.VI[REG_VPU_STAT].UL & 1)
@@ -117,11 +130,10 @@ __fi void _vu0run(bool breakOnMbit, bool addCycles, bool sync_only, bool runAhea
 	}
 }
 
-void _vu0WaitMicro()   { _vu0run(1, 1, 0, 0); } // Runs VU0 Micro Until E-bit or M-Bit End
-void _vu0FinishMicro() { _vu0run(0, 1, 0, 0); } // Runs VU0 Micro Until E-Bit End
-void vu0Finish()	   { _vu0run(0, 0, 0, 0); } // Runs VU0 Micro Until E-Bit End (doesn't stall EE)
-void vu0Sync()		   { _vu0run(0, 0, 1, 0); } // Runs VU0 until it catches up (exact)
-void vu0SyncRunAhead() { _vu0run(0, 0, 1, 1); } // Catches up, but runs a 16-cycle minimum (non-interlocked)
+void _vu0WaitMicro()   { _vu0run(1, 1, 0); } // Runs VU0 Micro Until E-bit or M-Bit End
+void _vu0FinishMicro() { _vu0run(0, 1, 0); } // Runs VU0 Micro Until E-Bit End
+void vu0Finish()	   { _vu0run(0, 0, 0); } // Runs VU0 Micro Until E-Bit End (doesn't stall EE)
+void vu0Sync()		   { _vu0run(0, 0, 1); } // Runs VU0 until it catches up (exact)
 
 namespace R5900 {
 namespace Interpreter{
@@ -256,6 +268,7 @@ void CTC2() {
 			// The kick does not consume the write: a CFC2 reads the address back.
 			VU0.VI[REG_CMSAR1].UL = cpuRegs.GPR.r[_Rt_].UL[0] & 0xFFFF;
 			vu1Finish(true);
+			vu1CountProgramStart();
 			vu1ExecMicro(cpuRegs.GPR.r[_Rt_].US[0]);	// Execute VU1 Micro SubRoutine
 			break;
 		case REG_STATUS_FLAG:

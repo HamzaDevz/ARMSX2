@@ -52,7 +52,6 @@ import coil.compose.SubcomposeAsyncImage
 import com.armsx2.TextureCatalog
 import com.armsx2.TexturePackInstallState
 import com.armsx2.TexturePackInstallState.InstallAction
-import com.armsx2.TexturePackLinks
 import com.armsx2.i18n.I18n
 import com.armsx2.i18n.str
 import com.armsx2.ui.common.GameCoverPlaceholder
@@ -62,18 +61,16 @@ import com.armsx2.ui.settings.SettingsControllerNav
 import com.armsx2.ui.settings.controllerFocusable
 
 /**
- * The online texture packs, full screen, a page of cubes at a time: each pack is its game's cover,
- * its name, and its creator with their picture. Shaped after Online Icons: the controller moves
- * between the cubes that are composed, and left or right at the edge of a page turns it, so the
- * pages flip rather than scroll. Sort by game, serial or creator (the creators then are cubes of
- * their own, each opening their packs); show every pack, the ones for the player's games, or the
- * installed ones; search names, games, serials and creators. A pack opens its window (PackWindow),
- * where Download is, and a download goes on when the browser closes ([TexturePackDownloads]).
+ * Full-screen browser for the online texture packs, a page of cubes at a time. Each cube is a pack
+ * (its game's cover, its name, its creator) or, when sorted by creator, a creator. The controller
+ * moves between the cubes, and left or right at the edge of a page turns it, so pages flip rather
+ * than scroll. Filters: Popular Today, all packs, the player's games, installed; search covers
+ * names, games, serials and creators. A pack opens its window (PackWindow), where Download is, and
+ * a download continues after the browser closes ([TexturePackDownloads]).
  */
 @Composable
 internal fun TexturePackBrowser(
     packs: List<TextureCatalog.Pack>,
-    links: Map<String, TexturePackLinks.Links>,
     /** The game in context, if any: the browser opens on My games rather than Popular Today, and its
      *  packs install there. */
     contextSerial: String?,
@@ -91,7 +88,7 @@ internal fun TexturePackBrowser(
     val fraction = TexturePackDownloads.progressFraction.floatValue
 
     var sortMode by rememberSaveable { mutableIntStateOf(SORT_GAME) }
-    // Opens on Popular Today, as Online Icons does; from a game's own texture settings, on its packs.
+    // Opens on Popular Today, or on the game's packs when opened from a game's texture settings.
     var filter by rememberSaveable { mutableIntStateOf(if (contextSerial != null) FILTER_MINE else FILTER_POPULAR) }
     var query by rememberSaveable { mutableStateOf("") }
     // The creator whose packs are showing, in creator mode; null shows the creators.
@@ -99,16 +96,16 @@ internal fun TexturePackBrowser(
     var page by rememberSaveable { mutableIntStateOf(0) }
     var openPackId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Popular Today: asked of the counter every time the browser opens, as Online Icons does.
+    // Popular Today is requested from the counter each time the browser opens.
     LaunchedEffect(Unit) { TexturePackStats.refreshPopular() }
     val popular = TexturePackStats.popular.value
     val popularAsked = TexturePackStats.asked.value
 
-    val shownPacks = remember(packs, links, installed, filter, query, sortMode, popular) {
+    val shownPacks = remember(packs, installed, filter, query, sortMode, popular) {
         val q = query.trim().lowercase()
         val matches = { p: TextureCatalog.Pack ->
             q.isEmpty() || p.name.lowercase().contains(q) || p.gameTitle.lowercase().contains(q) ||
-                p.serials.any { it.lowercase().contains(q) } || creatorOf(p, links[p.id]).lowercase().contains(q)
+                p.serials.any { it.lowercase().contains(q) } || p.creatorText.lowercase().contains(q)
         }
         if (filter == FILTER_POPULAR) {
             // In the counter's order, most downloaded first.
@@ -125,8 +122,8 @@ internal fun TexturePackBrowser(
             }.sortedWith(if (sortMode == SORT_SERIAL) BY_SERIAL else BY_GAME)
         }
     }
-    val groups = remember(shownPacks, links) { creatorGroups(shownPacks, links) }
-    val creatorTotal = remember(packs, links) { creatorGroups(packs, links).count { it.key.isNotEmpty() } }
+    val groups = remember(shownPacks) { creatorGroups(shownPacks) }
+    val creatorTotal = remember(packs) { creatorGroups(packs).count { it.key.isNotEmpty() } }
     val viewingCreator = sortMode == SORT_CREATOR && creatorKey != null
     val creator = if (viewingCreator) groups.firstOrNull { it.key == creatorKey } else null
     // What the pages hold: packs, or in creator mode the creators until one is picked.
@@ -136,9 +133,9 @@ internal fun TexturePackBrowser(
         else -> null
     }
     val count = packItems?.size ?: groups.size
-    // Shuffle, on All only, as in Online Icons: turning it on leaves the page as it is, and from then
-    // on every turn, either way, deals a page of random cubes ([dealt], indices into the list) instead
-    // of the next in order. Off, the list is back in order from the page the first cube showing is on.
+    // Shuffle (All only): turning it on keeps the current page, then every turn deals a random page
+    // ([dealt], indices into the list) instead of the next in order. Turning it off resumes list
+    // order at the page holding the first cube showing.
     var shuffleOn by remember { mutableStateOf(false) }
     var dealt by remember { mutableStateOf<List<Int>?>(null) }
     // A new filter, search or sort starts at the first page. Going into a creator and back out does
@@ -186,7 +183,6 @@ internal fun TexturePackBrowser(
 
     PadModal(
         key = LAYER,
-        // Back from a creator's packs goes to the creators first; from anywhere else it closes.
         onDismiss = { if (viewingCreator) backToCreators() else onClose() },
         scrimAlpha = 1f,
         initialFocusId = "$LAYER.tile.0",
@@ -225,7 +221,6 @@ internal fun TexturePackBrowser(
                         shuffleOn = shuffleOn,
                         onShuffle = {
                             if (shuffleOn) {
-                                // Back in order, at the page the first cube showing sits on.
                                 dealt?.firstOrNull()?.let { anchor -> page = anchor / perPageNow.coerceAtLeast(1) }
                                 dealt = null
                             }
@@ -247,7 +242,6 @@ internal fun TexturePackBrowser(
                         val pages = ((count + perPage - 1) / perPage).coerceAtLeast(1)
                         val current = page.coerceAtMost(pages - 1)
                         val first = current * perPage
-                        // Shuffling: Shuffle on, on All, with more than a page to deal from.
                         val shuffling = shuffleOn && filter == FILTER_ALL && count > perPage
                         val onPage: List<Int> = (if (shuffling) dealt?.filter { it < count }?.takeIf { it.isNotEmpty() } else null)
                             ?: (first until minOf(first + perPage, count)).toList()
@@ -307,7 +301,6 @@ internal fun TexturePackBrowser(
                                             val pack = packItems[index]
                                             PackCube(
                                                 pack = pack,
-                                                links = links[pack.id],
                                                 unknownName = unknownName,
                                                 action = TexturePackInstallState.actionFor(installed[pack.id], pack),
                                                 downloading = busyId == pack.id,
@@ -338,7 +331,7 @@ internal fun TexturePackBrowser(
                                 ?.let { onPage.getOrNull(it) }?.let { i ->
                                     if (packItems != null) {
                                         val p = packItems[i]
-                                        listOf(p.name, creatorOf(p, links[p.id]).ifEmpty { unknownName }, packMb(p.sizeBytes))
+                                        listOf(p.name, p.creatorText.ifEmpty { unknownName }, packMb(p.sizeBytes))
                                             .joinToString("  ·  ")
                                     } else {
                                         val g = groups[i]
@@ -369,11 +362,9 @@ internal fun TexturePackBrowser(
 
     val openPack = openPackId?.let { id -> packs.firstOrNull { it.id == id } }
     if (openPack != null) {
-        val packLinks = links[openPack.id]
         PackWindow(
             pack = openPack,
-            links = packLinks,
-            creator = creatorOf(openPack, packLinks),
+            creator = openPack.creatorText,
             sizeText = "${packMb(openPack.sizeBytes)} · " +
                 str("textures.pack.files").replace("%d", openPack.fileCount.toString()),
             action = TexturePackInstallState.actionFor(installed[openPack.id], openPack),
@@ -388,7 +379,7 @@ internal fun TexturePackBrowser(
     }
 }
 
-/** What the browser is showing, how many there are, whose they are; and a download in progress. */
+/** Title and subtitle (with the creator's avatar in creator mode), and the download status. */
 @Composable
 private fun Header(title: String, subtitle: String, avatar: CreatorGroup?) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -521,7 +512,6 @@ private fun Controls(
     }
 }
 
-/** The selected cube's name and creator, and the page with its arrows. */
 @Composable
 private fun Footer(modifier: Modifier, selected: String, current: Int, pages: Int, shuffling: Boolean, onTurn: (Int) -> Unit) {
     Row(modifier.fillMaxWidth().height(FOOTER_H), verticalAlignment = Alignment.CenterVertically) {
@@ -542,12 +532,10 @@ private fun Footer(modifier: Modifier, selected: String, current: Int, pages: In
     }
 }
 
-/** One pack: its game's cover, its name, its creator with their picture; whether it is installed or
- *  has an update, and how far its download is. */
+/** One pack: cover, name, creator, an installed or update badge, and download progress. */
 @Composable
 private fun PackCube(
     pack: TextureCatalog.Pack,
-    links: TexturePackLinks.Links?,
     unknownName: String,
     action: InstallAction,
     downloading: Boolean,
@@ -606,9 +594,9 @@ private fun PackCube(
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(5.dp))
-            val creator = creatorOf(pack, links)
+            val creator = pack.creatorText
             Row(verticalAlignment = Alignment.CenterVertically) {
-                CreatorAvatar(creator, links?.avatar, 18.dp)
+                CreatorAvatar(creator, pack.lead?.avatar, 18.dp)
                 Spacer(Modifier.width(6.dp))
                 Text(
                     creator.ifEmpty { unknownName }, color = Color(0xFFCFE0FF), fontSize = 11.sp,
@@ -625,7 +613,6 @@ private fun PackCube(
     }
 }
 
-/** One creator: their picture (their initials where there is none), their name, how many packs. */
 @Composable
 private fun CreatorCube(
     group: CreatorGroup,
@@ -690,7 +677,6 @@ private fun Badge(mark: String, color: Color) {
     }
 }
 
-/** A small rounded button: a sort, a filter, a page arrow, Cancel. */
 @Composable
 private fun BrowserChip(
     label: String,
@@ -744,23 +730,16 @@ internal class CreatorGroup(
     val packs: List<TextureCatalog.Pack>,
 )
 
-internal fun creatorGroups(packs: List<TextureCatalog.Pack>, links: Map<String, TexturePackLinks.Links>): List<CreatorGroup> {
+internal fun creatorGroups(packs: List<TextureCatalog.Pack>): List<CreatorGroup> {
     val byKey = LinkedHashMap<String, MutableList<TextureCatalog.Pack>>()
-    for (p in packs) byKey.getOrPut(creatorOf(p, links[p.id]).substringBefore(", ").trim()) { ArrayList() }.add(p)
+    for (p in packs) byKey.getOrPut(p.lead?.name.orEmpty()) { ArrayList() }.add(p)
     return byKey.map { (key, list) ->
-        CreatorGroup(key, key, list.firstNotNullOfOrNull { links[it.id]?.avatar }, list.sortedWith(BY_GAME))
+        CreatorGroup(key, key, list.firstNotNullOfOrNull { it.lead?.avatar }, list.sortedWith(BY_GAME))
     }.sortedWith(compareBy({ it.key.isEmpty() }, { it.key.lowercase() }))
 }
 
-/** Who made the pack: the archive's name for them, else the catalog's; empty when no one knows. */
-internal fun creatorOf(pack: TextureCatalog.Pack, links: TexturePackLinks.Links?): String = when {
-    links?.creator != null -> links.creator
-    links?.unknownCreator == true -> ""
-    else -> pack.authors.joinToString(", ")
-}
-
 /** The game's flat cover, from the same cover set as the library's covers. */
-internal fun packCoverUrl(serial: String) = "https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/default/$serial.jpg"
+internal fun packCoverUrl(serial: String) = com.armsx2.CoverSource.ps2Url(serial, use3d = false)
 
 // A game's packs together, then by pack name; keys lower-cased so "Zelda" does not sort before
 // "ape escape". By serial, a multi-region pack sits under its lowest serial.

@@ -60,6 +60,12 @@ private:
 	/// shift is the only correction the merge still makes. GS thread only.
 	GSFieldShiftDetector m_field_shift;
 
+	/// A movie is playing while the IPU has decoded a picture within the last VIDEO_MERGES merges:
+	/// the decode count last seen, and the merges left. GS thread only.
+	static constexpr int VIDEO_MERGES = 30;
+	u32 m_video_decode_count = 0;
+	int m_video_merges_left = 0;
+
 protected:
 	GSVector2i m_real_size{0, 0};
 
@@ -73,6 +79,14 @@ public:
 	virtual void Reset(bool hardware_reset) override;
 
 	virtual void Destroy();
+
+	/// Hands the device back everything this renderer holds from it, for a device that is destroyed
+	/// and replaced under a renderer that stays (GSreopen after a device loss). Anything kept would be
+	/// used later with the new device, which does not own it.
+	virtual void ReleaseDeviceObjects();
+
+	/// The field-shift detector, for tests.
+	GSFieldShiftDetector& GetFieldShiftDetector() { return m_field_shift; }
 
 	virtual void UpdateRenderFixes();
 

@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -84,6 +86,7 @@ import com.armsx2.ui.Colors
 import com.armsx2.ui.InGameOverlay
 import com.armsx2.ui.WindowImpl
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kr.co.iefriends.pcsx2.NativeApp
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.unit.Density
@@ -275,7 +278,7 @@ fun TouchControlsOverlay() {
             }
         }
 
-        val showPad = edit || (visMode != 0 && TouchControls.visible.value)
+        val showPad = edit || TouchControls.padShown()
         if (!showPad) return@BoxWithConstraints
 
         if (edit) {
@@ -710,7 +713,7 @@ private fun ButtonWidget(
 
 /** True if the asset ships a separate pressed variant. CIRCLE and
  *  SQUARE only have the resting sprite. */
-private fun hasPressedSprite(id: TouchButtonId): Boolean = when (id) {
+internal fun hasPressedSprite(id: TouchButtonId): Boolean = when (id) {
     TouchButtonId.CIRCLE, TouchButtonId.SQUARE -> false
     else -> true
 }
@@ -723,7 +726,7 @@ private fun hasPressedSprite(id: TouchButtonId): Boolean = when (id) {
  *  in [ControllerSkinStore]; skins have no pressed variant so [pressed] is ignored
  *  for the override (the built-in fallback keeps its pressed art). */
 @Composable
-private fun skinPainter(key: String?): Painter? {
+internal fun skinPainter(key: String?): Painter? {
     if (key == null) return null
     val active = ControllerSkinStore.activeSkinId.value ?: return null
     val ctx = LocalContext.current
@@ -746,10 +749,9 @@ private val SHOULDER_IDS = listOf(TouchButtonId.L1, TouchButtonId.R1, TouchButto
  * Height factor of each shoulder button's box while Tight shoulder buttons is on, else empty.
  *
  * Every widget is a square of its size, and with multi-touch on a button also answers anywhere in a
- * circle 1.24 times as wide. L1/R1's sprite is only 0.58 of its width tall, so those reached far
- * above and below the button and got in the way (a request pointing at NetherSX2, which keeps the
- * touch area to the button). With the option on, a shoulder's widget box, touch area and the
- * regions other layers leave to it are all its artwork's box.
+ * circle 1.24 times as wide. L1/R1's sprite is only 0.58 of its width tall, so those reach far
+ * above and below the button and get in the way. With the option on, a shoulder's widget box,
+ * touch area and the regions other layers leave to it are all its artwork's box.
  */
 @Composable
 private fun tightShoulderFactors(): Map<TouchButtonId, Float> {
@@ -763,7 +765,7 @@ private fun tightShoulderFactors(): Map<TouchButtonId, Float> {
 }
 
 /** Logical skin key for a button, or null for buttons with no skin slot. */
-private fun skinKeyFor(id: TouchButtonId): String? = when (id) {
+internal fun skinKeyFor(id: TouchButtonId): String? = when (id) {
     TouchButtonId.CROSS -> "cross"
     TouchButtonId.CIRCLE -> "circle"
     TouchButtonId.SQUARE -> "square"
@@ -785,7 +787,7 @@ private fun skinKeyFor(id: TouchButtonId): String? = when (id) {
     else -> null
 }
 
-private fun drawableFor(id: TouchButtonId, pressed: Boolean): Int = when (id) {
+internal fun drawableFor(id: TouchButtonId, pressed: Boolean): Int = when (id) {
     TouchButtonId.CROSS    -> if (pressed) R.drawable.pad_cross_pressed    else R.drawable.pad_cross
     TouchButtonId.CIRCLE   -> R.drawable.pad_circle
     TouchButtonId.SQUARE   -> R.drawable.pad_square
@@ -904,8 +906,8 @@ private fun UnifiedTouchLayer(
     // DOWN whose position lands inside one of these rects (defensive, in case the
     // above-layer consume ever races), so a tap on the stick / Pause can't leak
     // into a face button.
-    // Only widgets on screen: the square of a hidden extra analog button or GunCon 2 button was a
-    // dead spot for everything this layer drives, the D-pad included (#796).
+    // Only widgets on screen: the square of a hidden extra analog or GunCon 2 button would be a
+    // dead spot for everything this layer drives, the D-pad included.
     val foreignRects = layout.buttons.filter { cfg ->
         cfg.enabled && extraShown(cfg, gunAttached) && cfg.id.kind != TouchButtonId.Kind.DPAD &&
             (!isUnifiedKind(cfg.id.kind) || cfg.tapToHold)
@@ -1158,9 +1160,9 @@ private fun UnifiedTouchLayer(
                             val aggDir = current.keys.fold(DpadState()) { acc, f -> acc or dirContribution(f) }
                             // P½ re-sends every held pressure button at its new strength as it goes
                             // down or up, so what lets go goes first, then P½, then what presses.
-                            // The other way round, lifting "hold Square, slide onto P½" in Follow let
-                            // P½ go first and put Square back at full pressure for an instant on its
-                            // way up; and a button pressed along with P½ started at full.
+                            // In any other order, lifting "hold Square, slide onto P½" in Follow lets
+                            // P½ go first and puts Square back at full pressure for an instant, and a
+                            // button pressed along with P½ starts at full.
                             val released = pressed - agg
                             val added = agg - pressed
                             released.filterNot(::isPressure).forEach { glidePress(it, false) }
@@ -1239,8 +1241,11 @@ private fun PauseWidget(cfg: TouchButtonCfg, edit: Boolean) {
     } else {
         val opacity = TouchControls.opacity.floatValue
         // Drawn unless the user picked tap-to-reveal, or disabled the widget outright — a disabled
-        // pause is treated as hidden-but-tappable rather than gone, so it can't strand you.
-        val alwaysVisible = cfg.enabled && !TouchControls.pauseTapToReveal.value
+        // pause is treated as hidden-but-tappable rather than gone, so it can't strand you. Also
+        // not drawn while a gamepad is attached: its Back button opens the menu, and the glyph is
+        // only in the way. The corner still answers a tap or long-press either way.
+        val alwaysVisible = cfg.enabled && !TouchControls.pauseTapToReveal.value &&
+            !TouchControls.gamepadConnected.value
         var revealed by remember { mutableStateOf(false) }
         LaunchedEffect(revealed) {
             if (revealed) {
@@ -1821,6 +1826,8 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
     val extraHeld = remember(cfg.id) { mutableStateOf(false) }
     val opacity = TouchControls.opacity.floatValue
     val density = LocalDensity.current
+    // Holds a tap's stick click down for STICK_TAP_HOLD_MS after the finger has already lifted.
+    val clickScope = rememberCoroutineScope()
 
     // See MainActivityRuntime.dispatchGenericMotionEvent for the L / R axis mappings —
     // posCode / negCode per axis.
@@ -1837,6 +1844,9 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
             // Visual thumb caps inside the ring; force is normalized against the
             // same cap. Hoisted so the floating-origin clamp can reuse it.
             val capPx = radiusPx * 0.66f
+            // How far a tap may wander from where it landed and still be a tap (TouchControls
+            // .stickTapClick): 15% of the stick's reach, and never under the usual touch slop.
+            val tapSlopPx = maxOf(with(density) { 8.dp.toPx() }, capPx * 0.15f)
             awaitPointerEventScope {
                 // Lock the gesture onto the pointer that started it. Tracking
                 // ev.changes.firstOrNull() instead would let a SECOND finger
@@ -1844,6 +1854,13 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                 // or release mid-gesture (worse with the floating origin, which
                 // would then re-capture at the surviving finger's position).
                 var activeId: androidx.compose.ui.input.pointer.PointerId? = null
+                // When the gesture began, where it landed, and the furthest it has been from there:
+                // a short one that never left that spot is a tap (TouchControls.stickTapClick).
+                // Measured from the landing point rather than the stick's centre, so a tap anywhere
+                // on a fixed stick counts, not only one within a few pixels of its middle.
+                var downAtMs = 0L
+                var downAt = Offset.Zero
+                var maxDrift = 0f
                 // End the gesture: recentre, let go of the stick and the extra button, and stop
                 // counting as a touch for the auto-hide timer.
                 fun letGo() {
@@ -1873,7 +1890,12 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                             ev.changes.firstOrNull { it.id == activeId }
                         // Release: our tracked pointer lifted or is gone.
                         if (tracked == null || !tracked.pressed) {
-                            if (activeId != null) letGo()
+                            if (activeId != null) {
+                                val tapped = TouchControls.stickTapClick.value && maxDrift <= tapSlopPx &&
+                                    android.os.SystemClock.uptimeMillis() - downAtMs <= STICK_TAP_MS
+                                letGo()
+                                if (tapped) clickStick(clickScope, cfg.id == TouchButtonId.L_STICK)
+                            }
                             continue
                         }
                         // Start of gesture: lock onto this pointer's id. A thumb on the stick is the
@@ -1883,7 +1905,12 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                         if (activeId == null) {
                             activeId = tracked.id
                             TouchControls.beginTouchHold()
+                            downAtMs = android.os.SystemClock.uptimeMillis()
+                            downAt = tracked.position
+                            maxDrift = 0f
                         }
+                        val drift = (tracked.position - downAt).getDistance()
+                        if (drift > maxDrift) maxDrift = drift
                         val cxLocal = size.width / 2f
                         val cyLocal = size.height / 2f
                         // Floating stick: the FIRST touch-down point of a gesture becomes
@@ -1908,13 +1935,15 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                         val o = origin.value!!
                         val dx = tracked.position.x - o.x
                         val dy = tracked.position.y - o.y
+                        // Full tilt at the chosen travel (TouchControls.stickTravelPercent of the
+                        // cap); the thumb art is scaled to that, so it meets the ring's edge exactly
+                        // at full tilt whatever the travel.
+                        val travelPx = capPx * TouchControls.stickTravelPercent.intValue / 100f
                         val r = hypot(dx, dy)
-                        val scale = if (r > capPx) capPx / r else 1f
-                        val capDx = dx * scale
-                        val capDy = dy * scale
-                        thumb.value = Offset(capDx, capDy)
-                        var nx = (capDx / capPx).coerceIn(-1f, 1f)
-                        var ny = (capDy / capPx).coerceIn(-1f, 1f)
+                        val scale = if (r > travelPx) travelPx / r else 1f
+                        var nx = (dx * scale / travelPx).coerceIn(-1f, 1f)
+                        var ny = (dy * scale / travelPx).coerceIn(-1f, 1f)
+                        thumb.value = Offset(nx * capPx, ny * capPx)
                         // Honor the per-stick axis correction (swap first, then inverts)
                         // exactly like the physical-pad path (MainActivityRuntime.dispatchStick) — the
                         // tester's "Right Stick Invert Y works on a gamepad but the touch
@@ -1991,10 +2020,7 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
             alpha = opacity,
             modifier = Modifier
                 .fillMaxSize()
-                .offset(
-                    x = with(density) { baseShift.value.x.toDp() },
-                    y = with(density) { baseShift.value.y.toDp() },
-                ),
+                .stickShift { baseShift.value },
         )
         val thumbSizeDp = cfg.sizeDp * 0.62f
         Image(
@@ -2005,10 +2031,7 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
             alpha = opacity,
             modifier = Modifier
                 .align(Alignment.Center)
-                .offset(
-                    x = with(density) { (baseShift.value.x + thumb.value.x).toDp() },
-                    y = with(density) { (baseShift.value.y + thumb.value.y).toDp() },
-                )
+                .stickShift { baseShift.value + thumb.value }
                 .size(thumbSizeDp.dp),
         )
         // The extra analog button is no longer drawn here — it is its own widget (AnalogExtraWidget)
@@ -2018,6 +2041,15 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
         // handler ever sees it.
         if (edit) EditAdornment(cfg.id)
     }
+}
+
+/** Moves this element by [px], in whole pixels as a layout offset would. [px] is read in the layer
+ *  block and a translation is a property of the element's own render node, so a stick drag moves
+ *  it without recomposing the widget or re-recording the window's display list on every event. */
+private fun Modifier.stickShift(px: () -> Offset): Modifier = graphicsLayer {
+    val shift = px()
+    translationX = shift.x.roundToInt().toFloat()
+    translationY = shift.y.roundToInt().toFloat()
 }
 
 /* -------------------------------------------------------------------- */
@@ -2108,6 +2140,22 @@ private fun extraButtonCircle(): Pair<Offset, Float>? {
 }
 
 private data class StickCodes(val xPos: Int, val xNeg: Int, val yPos: Int, val yNeg: Int)
+
+/** Longest press on a stick that can still be a tap (TouchControls.stickTapClick). */
+private const val STICK_TAP_MS = 250L
+
+/** How long a tap holds the stick click: several of a game's pad polls at 30 or 60 Hz. */
+private const val STICK_TAP_HOLD_MS = 90L
+
+/** Click the stick a tap landed on, L3 or R3, and let go of it again [STICK_TAP_HOLD_MS] later. */
+private fun clickStick(scope: kotlinx.coroutines.CoroutineScope, left: Boolean) {
+    val code = if (left) android.view.KeyEvent.KEYCODE_BUTTON_THUMBL else android.view.KeyEvent.KEYCODE_BUTTON_THUMBR
+    scope.launch {
+        sendDigital(code, true)
+        delay(STICK_TAP_HOLD_MS)
+        sendDigital(code, false)
+    }
+}
 
 private data class StickEmit(
     val xPos: Int = 0,
@@ -2302,10 +2350,12 @@ private class HalfStickInputNode(private var params: HalfStickParams) : Modifier
             val leftStick = t.leftHalf
             val dx = ch.position.x - t.origin.x
             val dy = ch.position.y - t.origin.y
+            // Full tilt at the chosen travel, as on the on-screen sticks.
+            val travelPx = p.capPx * TouchControls.stickTravelPercent.intValue / 100f
             val r = hypot(dx, dy)
-            val scale = if (r > p.capPx) p.capPx / r else 1f
-            var nx = ((dx * scale) / p.capPx).coerceIn(-1f, 1f)
-            var ny = ((dy * scale) / p.capPx).coerceIn(-1f, 1f)
+            val scale = if (r > travelPx) travelPx / r else 1f
+            var nx = ((dx * scale) / travelPx).coerceIn(-1f, 1f)
+            var ny = ((dy * scale) / travelPx).coerceIn(-1f, 1f)
             if (ControllerMappings.stickSwapXY(leftStick)) { val tmp = nx; nx = ny; ny = tmp }
             if (ControllerMappings.stickInvertX(leftStick)) nx = -nx
             if (ControllerMappings.stickInvertY(leftStick)) ny = -ny
@@ -2379,13 +2429,12 @@ private fun isUnifiedKind(kind: TouchButtonId.Kind): Boolean =
     isMultiTouchKind(kind) || isGlideTargetKind(kind)
 
 /**
- * Whether one of the widgets every layout carries, enabled, is in use: the GunCon 2's buttons only
- * while a gun is attached, the extra analog button only while its Pad-settings toggle is on (one switch,
- * where players look for it; the layout entry only says where it sits and how big it is, so the editor
- * shows it whenever the toggle is on). Any other widget: true, its own enabled flag decides. The widget
- * loop and the touch layers ask the same question. A layer that kept out of the square of a widget that
- * is not on screen left a dead spot there, under whatever the player put on it (#796: the extra button's
- * spot, 0.10 / 0.34, sat on the D-pad once the D-pad joined the multi-touch layer).
+ * Whether a widget that every layout carries is on screen: the GunCon 2's buttons only while a gun
+ * is attached, the extra analog button only while its Pad-settings toggle is on (the layout entry
+ * only says where it sits and how big it is, so the editor shows it whenever the toggle is on). Any
+ * other widget: true, its own enabled flag decides. The widget loop and the touch layers all ask
+ * this, so no layer keeps out of the square of a widget that is not on screen; that square would
+ * be a dead spot under whatever the player put there.
  */
 private fun extraShown(cfg: TouchButtonCfg, gunAttached: Boolean): Boolean = when {
     cfg.id.kind == TouchButtonId.Kind.GUN -> gunAttached
@@ -2740,6 +2789,10 @@ private fun EditToolbar(modifier: Modifier = Modifier) {
             }
             ToolbarChip(if (TouchControls.floatingStick.value) str("touch.editor.floatingStickOn") else str("touch.editor.floatingStickOff")) {
                 TouchControls.setFloatingStick(!TouchControls.floatingStick.value)
+            }
+            // A tap on a stick clicks it (L3 / R3); next to the other stick behaviours.
+            ToolbarChip(if (TouchControls.stickTapClick.value) str("touch.editor.stickTapOn") else str("touch.editor.stickTapOff")) {
+                TouchControls.setStickTapClick(!TouchControls.stickTapClick.value)
             }
             ToolbarChip(if (TouchControls.fullHalfSticks.value) str("touch.editor.fullHalfSticksOn") else str("touch.editor.fullHalfSticksOff")) {
                 TouchControls.setFullHalfSticks(!TouchControls.fullHalfSticks.value)

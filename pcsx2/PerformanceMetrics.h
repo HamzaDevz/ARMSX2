@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <vector>
 #include "common/Threading.h"
 
 namespace PerformanceMetrics
@@ -76,38 +78,32 @@ namespace PerformanceMetrics
 	/// wall time). Called at VM shutdown so every -logfile run records it.
 	void LogSessionSummary();
 
-	/// Android ADPF (PerformanceHintManager): register the calling thread as perf-critical
-	/// so the OS ramps its CPU/GPU clocks toward the frame deadline instead of leaving them
-	/// low under emulation's bursty load. Called on the EE (CPU), GS and MTVU threads.
-	/// No-op on non-Android and below API 33 (symbols resolved via dlsym).
-	void AdpfRegisterCallingThread();
+	/// Android ADPF (PerformanceHintManager): the threads the OS ramps CPU clocks for toward the frame
+	/// deadline, instead of leaving them low under emulation's bursty load. The thread placement
+	/// (Placement::ApplyPlan) gives it the threads of the plan in effect; a different list ends the
+	/// session and the next frame opens one over the new list. No-op on non-Android and below API 33
+	/// (symbols resolved via dlsym).
+	void AdpfSetThreads(const std::vector<int32_t>& tids);
 	/// Enable/disable ADPF hinting at runtime (settings toggle). Default OFF (experimental).
 	void AdpfSetEnabled(bool enabled);
 	/// Close the ADPF session and forget registered threads (VM shutdown).
 	void AdpfShutdown();
 
 	/// The CPU thread's frame-work clock, driven by the frame limiter
-	/// (VMManager::Internal::Throttle). The period it measures is the frame's active EE/GS/VU
-	/// work, EXCLUDING the deliberate limiter sleep. The limiter waits twice per frame, at vsync
-	/// start and at vsync end, so a frame's work is two segments. OnFrameWorkSegmentComplete()
-	/// closes the segment that just ended (called at Throttle entry, before the sleep) and returns
-	/// its length in GetCPUTicks() units; OnFrameWorkBegin() opens the next segment after the
-	/// sleep; OnFrameWorkPaused() invalidates the frame when we are not frame-limiting
-	/// (unlimited / host-vsync pacing / execution interrupted), so no wall-time-with-wait
-	/// duration is measured. Zero back from OnFrameWorkSegmentComplete() means no segment was
-	/// open. `frame_end` marks the frame's last wait (vsync end).
-	///
-	/// Two consumers share this one timestamp: the Android ADPF hint, which sums the two
-	/// segments and reports them to PerformanceHintManager at the frame's last wait
-	/// (reportActualWork = the last workload cycle, not the frame interval), and the dynamic EE
-	/// cycle-rate sampler, which is the same measurement on every platform.
+	/// (VMManager::Internal::Throttle). It measures the frame's active EE/GS/VU work, excluding
+	/// the deliberate limiter sleep. The limiter waits twice per frame, at vsync start and at
+	/// vsync end, so a frame's work is two segments. OnFrameWorkSegmentComplete() closes the
+	/// segment that just ended (called at Throttle entry, before the sleep) and returns its length
+	/// in GetCPUTicks() units, or zero if no segment was open; `frame_end` marks the frame's last
+	/// wait. OnFrameWorkBegin() opens the next segment after the sleep. OnFrameWorkPaused()
+	/// invalidates the frame when not frame-limiting (unlimited, host-vsync pacing, execution
+	/// interrupted), so no duration that includes a wait is measured.
 	u64 OnFrameWorkSegmentComplete(u64 now_ticks, bool frame_end);
 	void OnFrameWorkBegin();
 	void OnFrameWorkPaused();
 
 	/// The CPU (EE) thread's own CPU time, in Threading::GetThreadTicksPerSecond() units.
-	/// Reads the same handle SetCPUThread() registered, so there is one handle rather than
-	/// one per consumer. Zero if no CPU thread is registered.
+	/// Reads the handle SetCPUThread() registered. Zero if no CPU thread is registered.
 	u64 GetCPUThreadCPUTime();
 
 	/// Sets the EE thread for CPU usage calculations.
@@ -126,8 +122,8 @@ namespace PerformanceMetrics
 
 	/// Sets the timer for the IOP thread (exists only while the IOP runs on its own thread, concurrently
 	/// with the EE). Registered by the VM when it starts the thread and cleared before it is joined; an empty
-	/// handle means no such thread exists, which is the default configuration. Without it the EE thread's
-	/// figure alone reads as a drop in cost that is really the IOP's work moved to another thread.
+	/// handle means no such thread exists, which is the default configuration. Without it, IOP work
+	/// moved off the EE thread would look like a drop in EE cost.
 	void SetIOPThread(Threading::ThreadHandle thread);
 
 	u64 GetFrameNumber();
@@ -142,6 +138,16 @@ namespace PerformanceMetrics
 	float GetAverageFrameTime();
 	float GetMinimumFrameTime();
 	float GetMaximumFrameTime();
+	/// Who takes the longest frame, each with a window of its own: the thread observer, and the placement runtime at the
+	/// frame sampler's window.
+	enum class LongestFrameReader : u8
+	{
+		ThreadObserver,
+		Placement,
+		Count,
+	};
+	/// The longest frame since `reader` last took it, in ms.
+	float TakeLongestFrameTime(LongestFrameReader reader);
 
 	double GetCPUThreadUsage();
 	double GetCPUThreadAverageTime();
@@ -178,11 +184,9 @@ namespace PerformanceMetrics
 	void SetGPUTimerSupported(bool supported);
 	bool HasGPUTimer();
 
-	/// The figures of the last window Update() closed (about every 0.5 s), copied together.
-	/// Update() runs on the GS thread and the getters above are plain reads of what it wrote, so a reader on
-	/// another thread can see half of one window and half of the next; this copy cannot. `sequence` counts the
-	/// windows closed so far and never goes back, so a reader that keeps the last value it saw knows when a
-	/// new window has arrived instead of reading the same one twice.
+	/// The figures of the last window Update() closed (about every 0.5 s), copied together as one
+	/// consistent set. `sequence` counts the windows closed so far and never goes back, so a reader can
+	/// tell when a new window has arrived.
 	struct WindowSnapshot
 	{
 		u32 sequence = 0;
@@ -204,6 +208,8 @@ namespace PerformanceMetrics
 		float gs_ms = 0.0f;
 		float gs_back_ms = 0.0f;
 		float gpu_ms = 0.0f;
+		// Times the GS thread blocked on the GPU out of turn (GSPerfMon::GpuBlockingWaits), per vsync of the window.
+		float gpu_waits_per_frame = 0.0f;
 	};
 
 	/// False when no window has been closed yet or the GS thread is in the middle of closing one (try again

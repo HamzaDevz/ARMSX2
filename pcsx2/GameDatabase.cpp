@@ -685,6 +685,11 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(
 	// TODO - config - this could be simplified with maps instead of bitfields and enums
 	for (const auto& it : speedHacks)
 	{
+		// mtvu and iopThread belong to the thread placement (Placement::ResolveStructure), which weighs them against
+		// the player's choice: off forces the thread off, on is where Auto starts.
+		if (it.first == SpeedHack::MTVU || it.first == SpeedHack::IOPThread)
+			continue;
+
 		if (!wanted(overrides.Has(it.first), Pcsx2Config::SpeedhackOptions::GetSpeedHackName(it.first), it.second))
 			continue;
 
@@ -692,9 +697,8 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(
 		// are effectively booleans like the gamefixes
 		config.Speedhacks.Set(it.first, it.second);
 
-		// The database has just staked a compatibility claim on this game's EE timing.
-		// Record it: the resolved selector cannot say so afterwards, and the dynamic
-		// governor is only allowed to move a rate nobody claimed.
+		// Record that the database set the EE cycle rate: the resolved selector cannot say so
+		// afterwards, and the dynamic governor only moves a rate nobody claimed.
 		if (it.first == SpeedHack::EECycleRate)
 			config.GameDBSetEECycleRate = true;
 
@@ -852,7 +856,8 @@ bool GameDatabaseSchema::GameEntry::configMatchesHWFix(const Pcsx2Config::GSOpti
 			return (config.UserHacks_CPUCLUTRender == value);
 
 		case GSHWFixId::BackThread:
-			return (config.BackThread == (value != 0));
+			// Not read, so there is nothing for a player's choice to override.
+			return true;
 
 		case GSHWFixId::GPUTargetCLUT:
 			return (static_cast<int>(config.UserHacks_GPUTargetCLUTMode) == value);
@@ -1118,12 +1123,7 @@ void GameDatabaseSchema::GameEntry::applyGSHardwareFixes(
 				break;
 
 			case GSHWFixId::BackThread:
-			{
-				// A recommendation, not an order: it can turn the split on, never off, and only on a host with the cores for it.
-				if (value != 0 && !config.BackThread && VMManager::Internal::CanSplitGS())
-					config.BackThread = true;
-			}
-			break;
+				continue; // not read: the thread placement turns the split on by measurement
 
 			case GSHWFixId::GPUTargetCLUT:
 			{
@@ -1204,7 +1204,6 @@ void GameDatabaseSchema::GameEntry::applyGSHardwareFixes(
 
 			case GSHWFixId::RecommendedAccurateAlphaTest:
 			{
-				// Quiet also while auto-tune applies a trial: a toast per apply stacks up (see AutoTune::IsApplyingSettings).
 				if (quiet || AutoTune::IsApplyingSettings())
 					break;
 
@@ -1229,7 +1228,6 @@ void GameDatabaseSchema::GameEntry::applyGSHardwareFixes(
 
 			case GSHWFixId::RecommendedHWAA1:
 			{
-				// Quiet also while auto-tune applies a trial: a toast per apply stacks up (see AutoTune::IsApplyingSettings).
 				if (quiet || AutoTune::IsApplyingSettings())
 					break;
 
@@ -1347,15 +1345,15 @@ std::vector<GameDatabaseSchema::GameEntry::ClaimableSetting> GameDatabaseSchema:
 
 void GameDatabase::loadFile(const std::string& path, const std::string& name, bool is_override)
 {
-	std::optional<std::string> buffer = FileSystem::ReadFileToString(path.c_str());
+	std::optional<std::string> buffer;
 #ifdef ARMSX2_EMBEDDED_RESOURCES
-	// Same deal as the shaders: a core is handed a system directory and there is
-	// no telling what is in it. Without the database every game runs without its
-	// fixes and patches, which is not a failure anyone would connect back to a
-	// missing file, so carry a copy.
-	if (!buffer.has_value() && !is_override)
-		buffer = EmbeddedResources::Read(name.c_str());
+	// As with the shaders, the built-in copy wins over the resources directory.
+	// Without the database every game runs without its fixes and patches, which
+	// is not a failure anyone would connect back to a missing or stale file.
+	buffer = EmbeddedResources::Read(name.c_str());
 #endif
+	if (!buffer.has_value())
+		buffer = FileSystem::ReadFileToString(path.c_str());
 	if (!buffer.has_value())
 	{
 		// Override file is optional — silent skip when not shipped.
@@ -1416,19 +1414,33 @@ void GameDatabase::initDatabase()
 		/*is_override=*/true);
 }
 
-void GameDatabase::ensureLoaded()
+// The Android library can look a game up before the core has set its folders, and on the first launch
+// after an update the shipped resources are still being written then. A load at that point finds no file,
+// and call_once kept that empty database for the rest of the session, so no game got its fixes until the
+// app was restarted. Nothing loads until the resources folder is known; until then a lookup finds nothing.
+static bool loadOnceFolderIsSet()
 {
+	if (EmuFolders::Resources.empty())
+		return false;
+
 	std::call_once(s_load_once_flag, []() {
 		Common::Timer timer;
 		Console.WriteLn(fmt::format("GameDB: Has not been initialized yet, initializing..."));
-		initDatabase();
+		GameDatabase::initDatabase();
 		Console.WriteLn("GameDB: %zu games on record (loaded in %.2fms)", s_game_db.size(), timer.GetTimeMilliseconds());
 	});
+	return true;
+}
+
+void GameDatabase::ensureLoaded()
+{
+	loadOnceFolderIsSet();
 }
 
 const GameDatabaseSchema::GameEntry* GameDatabase::findGame(const std::string_view serial)
 {
-	GameDatabase::ensureLoaded();
+	if (!loadOnceFolderIsSet())
+		return nullptr;
 
 	auto iter = s_game_db.find(StringUtil::toLower(serial));
 	return (iter != s_game_db.end()) ? &iter->second : nullptr;
@@ -1436,7 +1448,8 @@ const GameDatabaseSchema::GameEntry* GameDatabase::findGame(const std::string_vi
 
 std::vector<std::pair<std::string, const GameDatabaseSchema::GameEntry*>> GameDatabase::findArcadeGames()
 {
-	GameDatabase::ensureLoaded();
+	if (!loadOnceFolderIsSet())
+		return {};
 
 	std::vector<std::pair<std::string, const GameDatabaseSchema::GameEntry*>> games;
 	for (const auto& [serial, entry] : s_game_db)

@@ -1,26 +1,24 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// Deterministic sequence coverage for the dynamic EE cycle-rate governor's decision
-// half. No VM, no clock, no settings: every test is a fixed list of window samples
-// fed to EECycleRateController, and the assertions are the decisions it returns.
+// Deterministic coverage for the dynamic EE cycle-rate governor's decision half. No VM, no
+// clock, no settings: every test feeds EECycleRateController a fixed list of window samples
+// and asserts the decisions it returns.
 //
-// This is where the feature's real risk lives. Whether the governor oscillates,
-// walks to the floor against a bottleneck it cannot move, or reacts to one late
-// frame is decided entirely by these rules, and none of it can be settled from a
-// paced device run - a device run tells you the answer was wrong, not which rule
-// produced it.
-//
-// The window is 500 ms of target time throughout, so the default two-second
-// warm-up and cooldown are four windows each and the ten-second downshift inhibit
-// is twenty. The tests spell those out rather than computing them, because a policy
-// change that silently halves a dwell should fail here.
+// The window is 500 ms of target time throughout, so the default two-second warm-up and
+// cooldown are four windows each and the ten-second downshift inhibit is twenty. The tests
+// spell those out rather than computing them, so a policy change that silently halves a
+// dwell fails here.
 
 #include "EECycleRateController.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <functional>
+
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -34,6 +32,20 @@ namespace
 	using State = EECycleRateController::State;
 
 	constexpr double kWindow = 0.5;
+
+	// The step mechanics below (dwell, cooldown, effectiveness, eligibility, replay) are tested on the governor's earlier
+	// numbers, spelled out here: a step down on two overloaded windows, up on four headroom windows, a ten-second
+	// inhibit, no backoff. The defaults (the governor as the last resort) have tests of their own at the end.
+	EECycleRatePolicy Classic()
+	{
+		EECycleRatePolicy p;
+		p.downshift_dwell = 2;
+		p.upshift_dwell = 4;
+		p.upshift_p90 = 0.95f; // with the step's work ratio, at least the old 0.75 line from -1 and -2
+		p.ineffective_hold_seconds = 10.0;
+		p.backoff_cap = 1;
+		return p;
+	}
 
 	constexpr int kWarmupWindows = 4;
 	constexpr int kCooldownWindows = 4;
@@ -108,7 +120,6 @@ namespace
 			ASSERT_EQ(c.Update(sample, e), Decision::None) << "window " << i << " of " << count;
 	}
 
-	// Runs the warm-up out on neutral windows and leaves the controller observing.
 	void WarmUp(EECycleRateController& c, const EECycleRateEligibility& e)
 	{
 		FeedQuiet(c, DeadbandWindow(), e, kWarmupWindows);
@@ -126,7 +137,7 @@ namespace
 
 TEST(EECycleRateController, StartsDisabledAndBelievesTheBaseline)
 {
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	EXPECT_EQ(c.GetState(), State::Disabled);
 	EXPECT_EQ(c.GetEffective(), 0);
 
@@ -139,7 +150,7 @@ TEST(EECycleRateController, StartsDisabledAndBelievesTheBaseline)
 
 TEST(EECycleRateController, FloorIsTwoStepsDownAndNeverPastMinusThree)
 {
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(3);
 	EXPECT_EQ(c.GetFloor(), 1);
 	c.Reset(0);
@@ -153,7 +164,7 @@ TEST(EECycleRateController, FloorIsTwoStepsDownAndNeverPastMinusThree)
 TEST(EECycleRateControllerDownshift, TwoQualifyingOverloadWindowsLowerOneStep)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -171,7 +182,7 @@ TEST(EECycleRateControllerDownshift, TwoQualifyingOverloadWindowsLowerOneStep)
 TEST(EECycleRateControllerDownshift, OneOverloadWindowFollowedByACleanOneDoesNotLower)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -187,7 +198,7 @@ TEST(EECycleRateControllerDownshift, OneOverloadWindowFollowedByACleanOneDoesNot
 TEST(EECycleRateControllerDownshift, WallPressureWithoutOwnTimeDoesNotLower)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -202,7 +213,7 @@ TEST(EECycleRateControllerDownshift, WallPressureWithoutOwnTimeDoesNotLower)
 TEST(EECycleRateControllerDownshift, WallAndCpuPressureWithHighBlockedRatioDoesNotLower)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -217,7 +228,7 @@ TEST(EECycleRateControllerDownshift, WallAndCpuPressureWithHighBlockedRatioDoesN
 TEST(EECycleRateControllerDownshift, RepeatedOverloadStopsAtTheFloor)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -242,7 +253,7 @@ TEST(EECycleRateControllerDownshift, RepeatedOverloadStopsAtTheFloor)
 TEST(EECycleRateControllerUpshift, FourHeadroomWindowsRestoreOneStep)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e);
 	c.OnApplied(-1);
@@ -258,7 +269,7 @@ TEST(EECycleRateControllerUpshift, FourHeadroomWindowsRestoreOneStep)
 TEST(EECycleRateControllerUpshift, HeadroomNeverRaisesAboveTheBaseline)
 {
 	const auto e = Eligible(-1);
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(-1);
 	WarmUp(c, e);
 
@@ -270,7 +281,7 @@ TEST(EECycleRateControllerUpshift, HeadroomNeverRaisesAboveTheBaseline)
 TEST(EECycleRateControllerDeadband, AlternatingSamplesAroundTheThresholdsDoNotOscillate)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -291,7 +302,7 @@ TEST(EECycleRateControllerDeadband, AlternatingSamplesAroundTheThresholdsDoNotOs
 TEST(EECycleRateControllerDeadband, AlternatingOverloadAndHeadroomDoesNotTransition)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -310,7 +321,7 @@ TEST(EECycleRateControllerDeadband, AlternatingOverloadAndHeadroomDoesNotTransit
 TEST(EECycleRateControllerTimers, NothingTransitionsDuringWarmup)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 
 	// Boot, state load and JIT warm-up all look overloaded. Four windows of target
@@ -328,7 +339,7 @@ TEST(EECycleRateControllerTimers, NothingTransitionsDuringWarmup)
 TEST(EECycleRateControllerTimers, NothingTransitionsDuringCooldown)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e);
 	c.OnApplied(-1);
@@ -346,7 +357,7 @@ TEST(EECycleRateControllerTimers, NothingTransitionsDuringCooldown)
 TEST(EECycleRateControllerEffectiveness, AnIneffectiveStepIsGivenBackAndInhibitsAnother)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e, 1.20f);
 	c.OnApplied(-1);
@@ -372,16 +383,62 @@ TEST(EECycleRateControllerEffectiveness, AnIneffectiveStepIsGivenBackAndInhibits
 	EXPECT_EQ(c.GetSnapshot().overload_dwell, 0u);
 	EXPECT_DOUBLE_EQ(c.GetSnapshot().downshift_inhibit_seconds, 0.0);
 
-	// Once it is spent the governor is allowed to try again.
 	EXPECT_EQ(c.Update(OverloadWindow(1.20f), e), Decision::None);
 	EXPECT_EQ(c.Update(OverloadWindow(1.20f), e), Decision::StepDown);
 	EXPECT_EQ(c.GetEffective(), -1);
 }
 
+TEST(EECycleRateControllerEffectiveness, APauseKeepsTheBackoffAStateLoadClearsIt)
+{
+	// An ineffective step is given back and inhibits the next one for ten seconds. A pause in that time used to reset
+	// the controller, and the step was taken again 1 s after the resume's warm-up: every pause bought another try.
+	const auto e = Eligible();
+	const auto ineffective = [&](EECycleRateController& c) {
+		c.Reset(0);
+		StepDownOnce(c, e, 1.20f);
+		c.OnApplied(-1);
+		FeedQuiet(c, DeadbandWindow(), e, kCooldownWindows);
+		ASSERT_EQ(c.Update(OverloadWindow(1.20f), e), Decision::None);
+		ASSERT_EQ(c.Update(OverloadWindow(1.20f), e), Decision::StepUp);
+		c.OnApplied(0);
+		ASSERT_DOUBLE_EQ(c.GetSnapshot().downshift_inhibit_seconds, 10.0);
+	};
+
+	EECycleRateController paused(Classic());
+	ineffective(paused);
+	paused.Restart(0);
+	EXPECT_EQ(paused.GetState(), State::Warmup);
+	EXPECT_EQ(paused.GetEffective(), 0);
+	EXPECT_DOUBLE_EQ(paused.GetSnapshot().downshift_inhibit_seconds, 10.0) << "the inhibit outlives the pause";
+	// The warm-up's windows drain the inhibit as any usable window does; it then still covers what is left of it.
+	FeedQuiet(paused, OverloadWindow(1.20f), e, kWarmupWindows);
+	FeedQuiet(paused, OverloadWindow(1.20f), e, kInhibitWindows - kWarmupWindows);
+	EXPECT_EQ(paused.GetEffective(), 0) << "no step down while inhibited";
+
+	// Once it has run out, a step down is taken again.
+	EXPECT_EQ(paused.Update(OverloadWindow(1.20f), e), Decision::None);
+	EXPECT_EQ(paused.Update(OverloadWindow(1.20f), e), Decision::StepDown);
+	// And the growth of the backoff stayed: this test policy caps it at one, so a second ineffective step now holds
+	// the rate for good, where a fresh controller would wait ten seconds again.
+	paused.OnApplied(-1);
+	FeedQuiet(paused, DeadbandWindow(), e, kCooldownWindows);
+	ASSERT_EQ(paused.Update(OverloadWindow(1.20f), e), Decision::None);
+	ASSERT_EQ(paused.Update(OverloadWindow(1.20f), e), Decision::StepUp);
+	EXPECT_TRUE(std::isinf(paused.GetSnapshot().downshift_inhibit_seconds));
+
+	EECycleRateController loaded(Classic());
+	ineffective(loaded);
+	loaded.Reset(0);
+	EXPECT_DOUBLE_EQ(loaded.GetSnapshot().downshift_inhibit_seconds, 0.0) << "a state load starts over";
+	WarmUp(loaded, e);
+	EXPECT_EQ(loaded.Update(OverloadWindow(1.20f), e), Decision::None);
+	EXPECT_EQ(loaded.Update(OverloadWindow(1.20f), e), Decision::StepDown);
+}
+
 TEST(EECycleRateControllerEffectiveness, AnIneffectiveSecondStepKeepsTheEffectiveFirstOne)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -405,7 +462,6 @@ TEST(EECycleRateControllerEffectiveness, AnIneffectiveSecondStepKeepsTheEffectiv
 	EXPECT_EQ(c.GetSnapshot().ineffective_count, 1u);
 	c.OnApplied(-1);
 
-	// Eight inhibited windows of overload, and it stays where it is.
 	FeedQuiet(c, OverloadWindow(1.20f), e, kCooldownWindows);
 	FeedQuiet(c, OverloadWindow(1.20f), e, 4);
 	EXPECT_EQ(c.GetEffective(), -1);
@@ -433,7 +489,7 @@ TEST(EECycleRateControllerEffectiveness, AnIneffectiveSecondStepKeepsTheEffectiv
 TEST(EECycleRateControllerEffectiveness, AnEffectiveStepStands)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e, 1.20f);
 	c.OnApplied(-1);
@@ -451,7 +507,7 @@ TEST(EECycleRateControllerEffectiveness, AnEffectiveStepStands)
 TEST(EECycleRateControllerEligibility, LosingItRestoresTheBaselineAndClearsHistory)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e);
 	c.OnApplied(-1);
@@ -463,7 +519,6 @@ TEST(EECycleRateControllerEligibility, LosingItRestoresTheBaselineAndClearsHisto
 	EXPECT_EQ(c.GetSnapshot().headroom_dwell, 0u);
 	c.OnApplied(0);
 
-	// Already at the baseline: nothing more to ask for.
 	EXPECT_EQ(c.Update(DeadbandWindow(), Suspended()), Decision::None);
 
 	// Coming back starts a fresh warm-up, so the pre-suspension evidence is gone.
@@ -474,7 +529,7 @@ TEST(EECycleRateControllerEligibility, LosingItRestoresTheBaselineAndClearsHisto
 TEST(EECycleRateControllerEligibility, TheDynamicSettingGoingOffBehavesTheSameWay)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e);
 	c.OnApplied(-1);
@@ -487,7 +542,7 @@ TEST(EECycleRateControllerEligibility, TheDynamicSettingGoingOffBehavesTheSameWa
 TEST(EECycleRateControllerEligibility, LosingItCancelsAnUnappliedLowerRequest)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, e);
 
@@ -501,7 +556,7 @@ TEST(EECycleRateControllerEligibility, LosingItCancelsAnUnappliedLowerRequest)
 TEST(EECycleRateControllerEligibility, LosingItAtTheBaselineJustDisables)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -512,7 +567,7 @@ TEST(EECycleRateControllerEligibility, LosingItAtTheBaselineJustDisables)
 
 TEST(EECycleRateControllerEligibility, ABaselineChangeRestoresAndStartsOver)
 {
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	StepDownOnce(c, Eligible());
 	c.OnApplied(-1);
@@ -571,7 +626,7 @@ TEST(EECycleRateControllerValidity, UnusableWindowsCannotTransition)
 	{
 		EXPECT_FALSE(EECycleRateController::IsSampleUsable(bad[i])) << "sample " << i;
 
-		EECycleRateController c;
+		EECycleRateController c(Classic());
 		c.Reset(0);
 		WarmUp(c, e);
 		FeedQuiet(c, bad[i], e, 8);
@@ -583,7 +638,7 @@ TEST(EECycleRateControllerValidity, UnusableWindowsCannotTransition)
 TEST(EECycleRateControllerValidity, AnUnusableWindowBreaksADwellRun)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -600,7 +655,7 @@ TEST(EECycleRateControllerValidity, AnUnusableWindowBreaksADwellRun)
 TEST(EECycleRateControllerValidity, AnUnusableWindowDoesNotAdvanceTheWarmupClock)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 
 	auto gap = DeadbandWindow();
@@ -616,7 +671,7 @@ TEST(EECycleRateControllerValidity, AnUnusableWindowDoesNotAdvanceTheWarmupClock
 TEST(EECycleRateControllerSnapshot, ReportsWhatTheTraceNeeds)
 {
 	const auto e = Eligible();
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	WarmUp(c, e);
 
@@ -657,13 +712,9 @@ TEST(EECycleRateControllerPolicy, ATestPolicyDrivesTheDwellAndTheFloor)
 	EXPECT_EQ(c.GetEffective(), -1);
 }
 
-// --- CSV replay ------------------------------------------------------------
-//
-// The fixture is embedded rather than shipped as a file under a data directory,
-// because nothing else in tests/ctest locates a file from the source tree - there is
-// no CMake-defined data path and no convention to follow. The replay helper still
-// takes a path, so a captured trace from a device run can be handed to it directly;
-// the test just writes its own copy to a temp file first.
+// The CSV fixture is embedded because nothing else in tests/ctest locates a file from the
+// source tree. The replay helper takes a path, so a trace captured on a device can be passed
+// to it directly; the test writes its own copy to a temp file first.
 
 namespace
 {
@@ -770,9 +821,9 @@ namespace
 	}
 } // namespace
 
-// The shape a live trace actually has: the header comments, the diagnostic columns after
-// the twelfth, and a lifecycle row in the middle. Trimmed to the rows that matter - the
-// point is the parsing contract, not the sequence, which the test above already covers.
+// Shape of a live trace: header comments, diagnostic columns after the twelfth, and a
+// lifecycle row in the middle. Only the parsing contract matters here; the sequence is
+// covered by the test above.
 namespace
 {
 	const char* const kLiveTraceCsv =
@@ -800,7 +851,7 @@ TEST(EECycleRateControllerReplay, ATraceWithDiagnosticColumnsAndCommentsStillRep
 		out << kLiveTraceCsv;
 	}
 
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	ReplayCsvFile(path.string(), c);
 
@@ -822,7 +873,7 @@ TEST(EECycleRateControllerReplay, ARecordedWindowSequenceProducesTheRecordedDeci
 		out << kReplayCsv;
 	}
 
-	EECycleRateController c;
+	EECycleRateController c(Classic());
 	c.Reset(0);
 	ReplayCsvFile(path.string(), c);
 
@@ -830,4 +881,168 @@ TEST(EECycleRateControllerReplay, ARecordedWindowSequenceProducesTheRecordedDeci
 	EXPECT_EQ(c.GetSnapshot().transitions, 2u);
 
 	std::filesystem::remove(path);
+}
+
+// ---- The governor as the last resort, on the default policy ----
+
+namespace
+{
+	// A game whose EE meets its deadline or not by the rate it runs at: `p90_at(rate)`, late frames whenever p90 is
+	// over 1, the speed one over p90 (capped at real time). Returns the rate changes over `seconds` of game time.
+	struct EdgeGame
+	{
+		EECycleRateController c;
+		std::function<float(s8)> p90_at;
+		std::vector<std::pair<double, s8>> changes;
+		double t = 0;
+
+		explicit EdgeGame(std::function<float(s8)> p90) : p90_at(std::move(p90)) { c.Reset(0); }
+
+		void Run(double seconds, EECycleRateEligibility e = Eligible())
+		{
+			for (double end = t + seconds; t < end - 1e-9; t += kWindow)
+			{
+				const float p90 = p90_at(c.GetEffective());
+				EECycleRateWindowSample w = MakeWindow(p90, p90 > 1.0f ? 0.4f : 0.0f, 0.9f, 1.0f, 0.05f);
+				w.speed_ratio = std::min(1.0f, 1.0f / p90);
+				const s8 before = c.GetEffective();
+				c.Update(w, e);
+				if (c.GetEffective() != before)
+					changes.emplace_back(t, c.GetEffective());
+			}
+		}
+
+		int ChangesBetween(double from, double to) const
+		{
+			return static_cast<int>(std::count_if(changes.begin(), changes.end(), [&](const auto& x) { return x.first >= from && x.first < to; }));
+		}
+	};
+} // namespace
+
+TEST(EECycleRateGovernorLastResort, NothingIsLoweredWhileAnotherTunerHasSomethingToTry)
+{
+	EdgeGame g([](s8) { return 1.2f; });
+	EECycleRateEligibility e = Eligible();
+	e.others_first = true;
+	g.Run(300.0, e);
+	EXPECT_TRUE(g.changes.empty());
+	e.others_first = false;
+	g.Run(10.0, e);
+	ASSERT_FALSE(g.changes.empty());
+	EXPECT_EQ(g.changes[0].second, -1);
+	EXPECT_GE(g.changes[0].first, 300.0 + 5.0 - kWindow) << "5 s of overload once it may act";
+}
+
+TEST(EECycleRateGovernorLastResort, ALoweredRateGoesBackWhenAnotherTunerHasSomethingAgainButNotInsideATrial)
+{
+	EdgeGame g([](s8 r) { return r < 0 ? 0.9f : 1.2f; });
+	g.Run(20.0);
+	ASSERT_EQ(g.c.GetEffective(), -1);
+	EECycleRateEligibility e = Eligible();
+	e.others_first = true;
+	e.trial_in_flight = true;
+	g.Run(30.0, e);
+	EXPECT_EQ(g.c.GetEffective(), -1) << "a change inside a trial would be read as the trial's";
+	e.trial_in_flight = false;
+	EXPECT_EQ(g.c.Update(OverloadWindow(), e), Decision::RestoreBaseline);
+	EXPECT_EQ(g.c.GetEffective(), 0);
+}
+
+TEST(EECycleRateGovernorLastResort, ADipOfAFewSecondsLowersNothing)
+{
+	// The owner's log: a drop 1.2 s after a dip. Now an overload must hold for 5 s of game time, unbroken.
+	EECycleRateController c;
+	c.Reset(0);
+	const auto e = Eligible();
+	FeedQuiet(c, DeadbandWindow(), e, kWarmupWindows);
+	for (int round = 0; round < 20; round++)
+	{
+		for (int i = 0; i < 9; i++) // 4.5 s overloaded
+			ASSERT_EQ(c.Update(OverloadWindow(), e), Decision::None) << round;
+		ASSERT_EQ(c.Update(DeadbandWindow(), e), Decision::None) << round;
+	}
+	for (int i = 0; i < 9; i++)
+		ASSERT_EQ(c.Update(OverloadWindow(), e), Decision::None);
+	EXPECT_EQ(c.Update(OverloadWindow(), e), Decision::StepDown) << "the tenth window in a row";
+}
+
+TEST(EECycleRateGovernorLastResort, AGameAtRealTimeSpeedIsNotOverloaded)
+{
+	// Missed deadlines with the game at 96% of real time: not slow by the placement controller's line.
+	EECycleRateController c;
+	c.Reset(0);
+	const auto e = Eligible();
+	FeedQuiet(c, DeadbandWindow(), e, kWarmupWindows);
+	EECycleRateWindowSample w = OverloadWindow();
+	w.speed_ratio = 0.96f;
+	FeedQuiet(c, w, e, 200);
+	EXPECT_EQ(c.GetEffective(), 0);
+}
+
+TEST(EECycleRateGovernorLastResort, TheOwnersShapeSettlesOnOneRate)
+{
+	// God of War II on the RG 476H: at 0 the EE misses (p90 1.12, 89% speed, the EE 97 to 99% busy); at -1 it does
+	// 0.8 of the work and just meets (0.90). The old rules went 0 -> -1 -> 0 five times in 70 s. Now: one step down,
+	// and no step up, since at -1 the p90 times the step's work (0.90 x 1.25 = 1.13) leaves no margin.
+	EdgeGame g([](s8 r) { return r < 0 ? 0.90f : 1.12f; });
+	g.Run(600.0);
+	ASSERT_EQ(g.changes.size(), 1u);
+	EXPECT_EQ(g.changes[0].second, -1);
+	EXPECT_LT(g.changes[0].first, 10.0);
+}
+
+TEST(EECycleRateGovernorLastResort, AGameAtTheEdgeDoesNotFloat)
+{
+	// At -1 the EE has room (p90 0.6, x 1.25 = 0.75: a clear margin) but at 0 it misses: the step up is taken back each
+	// time. Each step up taken back doubles the stretch the next one needs (30, 60, 120, 240 s); after the fourth it
+	// stays at -1.
+	EdgeGame g([](s8 r) { return r < 0 ? 0.6f : 1.2f; });
+	g.Run(1800.0);
+	std::string trace;
+	for (const auto& [t, r] : g.changes)
+		trace += std::to_string(t) + " -> " + std::to_string(r) + "\n";
+	EXPECT_LE(g.ChangesBetween(0, 60), 3) << trace;
+	for (double minute = 60; minute < 900; minute += 60)
+		EXPECT_LE(g.ChangesBetween(minute, minute + 60), 2) << "minute " << minute / 60 << "\n" << trace;
+	EXPECT_LE(g.ChangesBetween(300, 900), 4) << trace;
+	EXPECT_LE(g.changes.size(), 9u) << trace;
+	EXPECT_EQ(g.ChangesBetween(900, 1800), 0) << "settled\n" << trace;
+	EXPECT_EQ(g.c.GetEffective(), -1);
+}
+
+TEST(EECycleRateGovernorLastResort, AnIneffectiveStepBacksOffLongerEachTime)
+{
+	// The EE rate is not what holds the game: every step is ineffective and given back, then the inhibit doubles
+	// (30, 60, 120, 240 s), then no more steps down: at most four changes in the first minute, fewer each minute after,
+	// and none once it has given up.
+	EdgeGame g([](s8) { return 1.2f; });
+	g.Run(1800.0);
+	std::string trace;
+	for (const auto& [t, r] : g.changes)
+		trace += std::to_string(t) + " -> " + std::to_string(r) + "\n";
+	EXPECT_LE(g.ChangesBetween(0, 60), 4) << trace;
+	EXPECT_LE(g.ChangesBetween(60, 180), 2) << trace;
+	EXPECT_LE(g.ChangesBetween(300, 900), 4) << trace;
+	EXPECT_LE(g.changes.size(), 10u) << trace;
+	EXPECT_EQ(g.ChangesBetween(900, 1800), 0) << "given up\n" << trace;
+	EXPECT_EQ(g.c.GetEffective(), 0);
+}
+
+TEST(EECycleRateGovernorLastResort, TheFloorAndTheCeilingAreThePlayers)
+{
+	// A per-game configured rate of +1: the governor never goes over it and never more than two steps under.
+	EECycleRateController c;
+	c.Reset(1);
+	EXPECT_EQ(c.GetBaseline(), 1);
+	EXPECT_EQ(c.GetFloor(), -1);
+}
+
+TEST(EECycleRateGovernorLastResort, AGameThatMeetsItsDeadlineWithRoomAtMinusOneStillStaysThere)
+{
+	// At -1 the p90 is 0.70; one step up does 1.25 times the work (0.88), over the 0.85 margin: the step up would miss
+	// at once, so it is not taken. Before, four windows at 0.75 or under took it, and the owner's log shows the rate
+	// going 0 -> -1 -> 0 five times in 70 s.
+	EdgeGame g([](s8 r) { return r < 0 ? 0.70f : 1.12f; });
+	g.Run(600.0);
+	EXPECT_EQ(g.changes.size(), 1u);
 }

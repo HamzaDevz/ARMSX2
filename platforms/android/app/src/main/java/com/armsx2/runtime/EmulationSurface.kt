@@ -22,6 +22,10 @@ class EmulationSurface(context: Context) :
     DisplayManager.DisplayListener {
     private var viewWidth = 0
     private var viewHeight = 0
+
+    // Auto-tune's trial of the hw scaler (AutoTuneStore.onDisplayScale): the step to use in place of the saved
+    // setting, -1 for none. Written from the core's thread, read on the UI thread.
+    @Volatile private var autoTuneScaler = -1
     private var gameActive = false
     private var lastRequestedFrameRate = Float.NaN
     private val displayManager =
@@ -75,7 +79,24 @@ class EmulationSurface(context: Context) :
         reportActualDisplayRefreshRate()
         applyFrameRatePreference()
         pushDisplayCutoutInset(width, height)
+        pushCameraRotation()
         NativeApp.onNativeSurfaceChanged(holder.surface, width, height)
+    }
+
+    /**
+     * Tell the EyeToy's camera how the screen is turned (cam-android.cpp). A camera built into the
+     * device turns with it, so its picture is turned back by this. Sent from here on creation and
+     * every rotation, and from onDisplayChanged for the half turn between the two landscapes,
+     * which changes no size.
+     */
+    private fun pushCameraRotation() {
+        val degrees = when (runCatching { currentDisplay()?.rotation }.getOrNull()) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        runCatching { NativeApp.setCameraDisplayRotation(degrees) }
     }
 
     /**
@@ -117,6 +138,7 @@ class EmulationSurface(context: Context) :
     override fun onDisplayChanged(displayId: Int) {
         if (displayId != currentDisplay()?.displayId) return
         reportActualDisplayRefreshRate()
+        pushCameraRotation()
     }
 
     /**
@@ -246,6 +268,15 @@ class EmulationSurface(context: Context) :
         applyOutputScale()
     }
 
+    /**
+     * Auto-tune tries a hw scaler step: [value] >= 0 is used in place of the saved setting until it is set to -1,
+     * which goes back to the saved one. Any thread; the surface is resized on the UI thread.
+     */
+    fun setAutoTuneScaler(value: Int) {
+        autoTuneScaler = value
+        post { applyOutputScale() }
+    }
+
     fun applyOutputScale() {
         if (viewWidth <= 0 || viewHeight <= 0) return
         // Scoped, not a raw pref: both of these are per-game overridable, so resolve the
@@ -260,14 +291,13 @@ class EmulationSurface(context: Context) :
         val effective = runCatching {
             com.armsx2.config.ConfigStore.resolveForGame(MainActivityRuntime.currentGame.value?.settingsKey)
         }.getOrElse { com.armsx2.ui.InGameOverlay.settingsState.value }
-        val multiplier = effective.output.hwScaler
+        val multiplier = if (autoTuneScaler >= 0) autoTuneScaler else effective.output.hwScaler
 
         // Base output resolution: an explicit "WxH" override when set (fixes wrong panel detection,
         // e.g. a 1920x1080 panel mis-reported as 1920x1200 which squishes 16:9 games — issue #398),
-        // otherwise the SurfaceView's laid-out size. The override is a landscape size: on a screen held
-        // upright its shape was stretched over the tall view, the game drawn the full height of the
-        // screen, squeezed, with bars at its sides (#790). There it sets only the resolution: the
-        // view's own shape, at the override's short side.
+        // otherwise the SurfaceView's laid-out size. The override is a landscape size; on a screen
+        // held upright it sets only the resolution: the view's own shape, at the override's short
+        // side.
         val override = parseResOverride(effective.output.screenResOverride)
         val (baseW, baseH) = when {
             override == null -> viewWidth to viewHeight
@@ -277,6 +307,10 @@ class EmulationSurface(context: Context) :
                 short to (short.toLong() * viewHeight / viewWidth).toInt()
             }
         }
+
+        // Auto-tune reads the setting in effect and the size it shrinks from to decide whether lowering it would
+        // change anything (the display resolution lever).
+        NativeApp.setOutputScaleState(multiplier, minOf(baseW, baseH))
 
         // hwScaler (if > 0) downscales the short side to 448*multiplier for weak GPUs, applied to
         // whatever base we picked above.

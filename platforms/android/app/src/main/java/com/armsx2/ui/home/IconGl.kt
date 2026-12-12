@@ -30,11 +30,9 @@ import kotlin.math.sin
 /**
  * Moving PS2 save icons drawn by the GPU, the way ARMSX3 draws its PS3 themes.
  *
- * The icons used to be drawn in software on the CPU, every frame of every moving tile, which with a
- * screenful moving kept an Odin 3's fan going. Here one GL thread with one OpenGL ES 3 context draws
- * each moving icon into its own small [IconView] (a TextureView) on the shared beat, with a depth
- * buffer and 4x multisampling, and the CPU's part is a few uniforms and, for an animated icon, its
- * blended vertex positions.
+ * One GL thread with one OpenGL ES 3 context draws each moving icon into its own small [IconView]
+ * (a TextureView) on the shared beat, with a depth buffer and 4x multisampling. The CPU's part is a
+ * few uniforms and, for an animated icon, its blended vertex positions.
  *
  * The maths is the software renderer's, moved into shaders: the same turn, camera tilt, framing
  * ([Ps2IconRenderer.framing], so the two agree to the pixel and the moving icon lands exactly on
@@ -45,7 +43,7 @@ import kotlin.math.sin
 internal object IconGl {
     private const val TAG = "IconGl"
     private const val FRAME_MS = 42L // about 24 frames a second, the software renderer's beat
-    // A full turn every six seconds, the unhurried spin of the console's own browser.
+    // A full turn every six seconds, like the console's own browser.
     private const val TURN_PER_SECOND = (2.0 * PI / 6.0).toFloat()
 
     /** False once the GPU path has failed to start; moving icons then use the software renderer. */
@@ -61,7 +59,7 @@ internal object IconGl {
     private var idle: EGLSurface = EGL14.EGL_NO_SURFACE
     private var failed = false
     private var program = 0
-    private var uYaw = 0; private var uPitch = 0; private var uCenter = 0; private var uFrame = 0
+    private var uYaw = 0; private var uPitch = 0; private var uCenter = 0; private var uFrame = 0; private var uPersp = 0
     private var uSize = 0; private var uDepth = 0; private var uLightMode = 0; private var uAmbient = 0
     private var uLightDir = 0; private var uLightColor = 0; private var uTex = 0
 
@@ -118,8 +116,6 @@ internal object IconGl {
         }
     }
 
-    // ---- the beat -----------------------------------------------------------------------------
-
     private val tick = object : Runnable {
         override fun run() {
             ticking = false
@@ -158,8 +154,6 @@ internal object IconGl {
         ticking = true
         handler.postAtTime(tick, now - now % FRAME_MS + FRAME_MS)
     }
-
-    // ---- drawing ------------------------------------------------------------------------------
 
     private fun draw(v: IconView) {
         val loaded = v.loaded ?: return
@@ -203,6 +197,7 @@ internal object IconGl {
         GLES30.glUniform3f(uFrame, f.scale, f.refY, f.baseY)
         GLES30.glUniform2f(uSize, w.toFloat(), h.toFloat())
         GLES30.glUniform1f(uDepth, f.depthRange)
+        GLES30.glUniform1f(uPersp, options.perspective)
         val sys = loaded.sys
         val floor = options.ambientFloor
         if (sys != null) {
@@ -255,8 +250,6 @@ internal object IconGl {
         handler.post { dropUnused() }
     }
 
-    // ---- setup --------------------------------------------------------------------------------
-
     private fun ensureGl(): Boolean {
         if (failed) return false
         if (context != EGL14.EGL_NO_CONTEXT) return true
@@ -275,6 +268,7 @@ internal object IconGl {
             GLES30.glUseProgram(program)
             uYaw = GLES30.glGetUniformLocation(program, "uYaw")
             uPitch = GLES30.glGetUniformLocation(program, "uPitch")
+            uPersp = GLES30.glGetUniformLocation(program, "uPersp")
             uCenter = GLES30.glGetUniformLocation(program, "uCenter")
             uFrame = GLES30.glGetUniformLocation(program, "uFrame")
             uSize = GLES30.glGetUniformLocation(program, "uSize")
@@ -349,6 +343,7 @@ uniform vec2 uCenter;
 uniform vec3 uFrame;
 uniform vec2 uSize;
 uniform float uDepth;
+uniform float uPersp;
 uniform int uLightMode;
 uniform vec3 uAmbient;
 uniform vec3 uLightDir[3];
@@ -363,6 +358,11 @@ void main() {
     float sx = uSize.x * 0.5 + rx * uFrame.x;
     float sy = uFrame.z + (aPos.y * uPitch.x - rz * uPitch.y - uFrame.y) * uFrame.x;
     float depth = aPos.y * uPitch.y + rz * uPitch.x;
+    if (uPersp > 0.0) {
+        float k = uPersp / max(uPersp + depth, 1e-3);
+        sx = uSize.x * 0.5 + (sx - uSize.x * 0.5) * k;
+        sy = uFrame.z + (sy - uFrame.z) * k;
+    }
     gl_Position = vec4(sx / uSize.x * 2.0 - 1.0, 1.0 - sy / uSize.y * 2.0, clamp(depth / uDepth, -1.0, 1.0), 1.0);
     vec3 n = vec3(aNormal.x * uYaw.x + aNormal.z * uYaw.y, aNormal.y, -aNormal.x * uYaw.y + aNormal.z * uYaw.x);
     float len = length(n);
@@ -568,9 +568,8 @@ internal class IconView(context: Context) : TextureView(context), TextureView.Su
     // recomposition to run, and Compose holds recompositions back while the activity is stopped,
     // which is exactly when the icons have to stop.
     //
-    // The window's own visibility, not [visibility]: a view also gets GONE here when it detaches,
-    // as an icon scrolling out of a list does, while the window and every other icon stay on
-    // screen. IconGl's switch is shared, so that GONE stopped all of them.
+    // The window's own visibility, not [visibility]: a view also gets GONE here when it detaches
+    // (an icon scrolling out of a list), and IconGl's switch is shared by every icon.
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         IconGl.setVisible(windowVisibility == VISIBLE)

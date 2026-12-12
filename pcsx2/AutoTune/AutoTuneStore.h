@@ -8,7 +8,7 @@
 //
 //   [AutoTune]
 //   Change.0 = resolution|EmuCore/GS|upscale_multiplier|=3|2|0.1210
-//   Change.1 = iop-thread|EmuCore/Speedhacks|iopThread|~|true|0.1830
+//   Change.1 = ee-governor|EmuCore/Speedhacks|DynamicEECycleRate|~|true|0.1830
 //   Rejected.0 = blending@0
 //
 // A Change line is `lever|section|key|original|new|gain`. The original is `=<text>` when the file had the
@@ -16,8 +16,7 @@
 // again, not freeze the global value into the file). The new value is the text the file holds. Rejected
 // lines are `lever@value`: a step that was tried and did not help.
 //
-// Everything here works on a SettingsInterface, so it runs on the per-game INI, on a memory interface in
-// a test, and without a VM.
+// Everything here works on a SettingsInterface, so it needs no VM.
 
 #pragma once
 
@@ -31,9 +30,10 @@ class SettingsInterface;
 
 namespace AutoTune
 {
+	/// The section holds Change and Rejected lines only. Any other line in it (the thread placement's, or the Version
+	/// of earlier builds) is not read, and goes the next time the record is written.
 	inline constexpr const char* kStoreSection = "AutoTune";
 
-	/// The settings key a lever writes.
 	struct LeverKey
 	{
 		const char* section;
@@ -62,7 +62,6 @@ namespace AutoTune
 	/// saves the file. What auto-tune already changed, and the record of it, stay.
 	bool DisableForManualChange(SettingsInterface& game_si, const char* section, const char* key, bool enabled_globally);
 
-	/// Writes a lever's value under its key, as the right type for that key.
 	void WriteLeverValue(SettingsInterface& si, AutoTuneLever lever, double value);
 
 	std::vector<Change> ReadChanges(const SettingsInterface& si);

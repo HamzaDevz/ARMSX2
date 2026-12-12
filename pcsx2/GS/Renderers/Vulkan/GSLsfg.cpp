@@ -16,7 +16,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
+#include <optional>
 
 #ifdef ARMSX2_HAS_LSFG
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
@@ -51,10 +53,12 @@ namespace GSLsfg
 		// the UI only needs a recent value, never a synchronised one.
 		std::atomic<bool> s_caps_known{false};
 		std::atomic<bool> s_is_vulkan{false};
-		std::atomic<u32> s_adreno_generation{0};
+		std::atomic<bool> s_gpu_supported{false};
 
-		// Sticky: a device that failed to initialise once will fail the same way every frame,
-		// and retrying inside the present path would turn one bad init into a per-frame stall.
+		// Sticky for the device: a device that failed to initialise once will fail the same way
+		// every frame, and retrying inside the present path would turn one bad init into a
+		// per-frame stall. A new device (another driver, a restarted renderer) clears it in
+		// NoteRendererCapability.
 		std::atomic<bool> s_init_failed{false};
 
 		// The structural PE check reads the file, and GetUnavailableReason() runs once per frame
@@ -77,21 +81,68 @@ namespace GSLsfg
 		/// "failed": everything initialised, there is simply nowhere to put a generated frame.
 		std::atomic<bool> s_no_headroom{false};
 		std::atomic<bool> s_no_shaders{false};
-		/// The half-precision shaders are the ones running, for the overlay: "LSFG: 60.00 fp16".
 		std::atomic<bool> s_fp16_active{false};
 		/// Frame generation's own GPU time per frame, ms, averaged over a second; 0 when unmeasured.
 		std::atomic<float> s_gpu_ms{0.0f};
-		// Why the shaders failed, in a few words, for the overlay; set with s_no_shaders.
+		// Shown after "no shaders" on the overlay; set with s_no_shaders.
 		std::mutex s_failure_mutex;
 		std::string s_failure_reason;
+
+		// The GPU and driver build from the last NoteRendererCapability, GS thread only, and whether
+		// NoteDeviceLost was called for it in this run or an earlier one. The settings screen reads
+		// the flag too.
+		std::string s_device_id;
+		std::atomic<bool> s_lost_device{false};
+
+		// Holds the device id of the last GPU lost while frame generation ran. One line: a phone has
+		// one GPU, and a new driver build gets a new id and so a fresh try.
+		std::string LostDeviceFilePath() { return Path::Combine(EmuFolders::Cache, "lsfg_lost_device.txt"); }
 	} // namespace
 
-	void NoteRendererCapability(bool is_vulkan, u32 adreno_generation)
+	void NoteRendererCapability(bool is_vulkan, bool gpu_supported, std::string device_id)
 	{
 		s_is_vulkan.store(is_vulkan, std::memory_order_relaxed);
-		s_adreno_generation.store(adreno_generation, std::memory_order_relaxed);
+		s_gpu_supported.store(gpu_supported, std::memory_order_relaxed);
+		// A new device gets a fresh attempt: the last failure may have been the old driver's.
+		s_init_failed.store(false, std::memory_order_relaxed);
+		s_no_shaders.store(false, std::memory_order_relaxed);
+		{
+			std::unique_lock failure_lock(s_failure_mutex);
+			s_failure_reason.clear();
+		}
+		// A verdict reached in this run holds for the same device even if it could not be written.
+		const bool lost_in_this_run = s_lost_device.load(std::memory_order_relaxed) && device_id == s_device_id;
+		const std::optional<std::string> lost_on =
+			device_id.empty() ? std::nullopt : FileSystem::ReadFileToString(LostDeviceFilePath().c_str());
+		s_lost_device.store(lost_in_this_run || (lost_on.has_value() && *lost_on == device_id), std::memory_order_relaxed);
+		s_device_id = std::move(device_id);
 		s_caps_known.store(true, std::memory_order_release);
 	}
+
+	void NoteDeviceLost()
+	{
+		s_lost_device.store(true, std::memory_order_relaxed);
+		Console.Error("LSFG: the GPU was lost while frame generation ran; it stays off on \"%s\".", s_device_id.c_str());
+		const std::string path = LostDeviceFilePath();
+		if (!s_device_id.empty() && !FileSystem::WriteStringToFile(path.c_str(), s_device_id))
+			Console.Error("LSFG: could not write %s; frame generation will be tried again next start.", path.c_str());
+	}
+
+	void ForgetDeviceLost()
+	{
+		s_lost_device.store(false, std::memory_order_relaxed);
+		FileSystem::DeleteFilePath(LostDeviceFilePath().c_str());
+	}
+
+	bool SwapChainWanted()
+	{
+		if (!GSConfig.LsfgEnabled)
+			return false;
+		SetDllPath(GSConfig.LsfgDllPath);
+		return IsAvailable();
+	}
+
+	bool LostDeviceOnThisGpu() { return s_lost_device.load(std::memory_order_relaxed); }
 
 	void SetDllPath(std::string path)
 	{
@@ -163,12 +214,11 @@ namespace GSLsfg
 			// VkDevice, and there is no equivalent path for the GLES backend.
 			if (!s_is_vulkan.load(std::memory_order_relaxed))
 				return Unavailable::NotVulkan;
-			// Adreno 7xx or newer, or a 6xx on Turnip (GSDeviceVK reports 6 only for that
-			// pairing). Asked of the resolved architecture rather than a GL_RENDERER substring
-			// search, for the same reason the Mali workarounds moved into the driver database: a
-			// parsed generation can say "7xx and up", a substring cannot.
-			if (s_adreno_generation.load(std::memory_order_relaxed) < 6)
+			// Adreno 7xx or newer, a 6xx on Turnip, or a Mali on malisx2; GSDeviceVK decides.
+			if (!s_gpu_supported.load(std::memory_order_relaxed))
 				return Unavailable::GpuUnsupported;
+			if (LostDeviceOnThisGpu())
+				return Unavailable::DeviceLost;
 		}
 
 		{
@@ -198,10 +248,11 @@ namespace GSLsfg
 			case Unavailable::Available: return "available";
 			case Unavailable::NotCompiledIn: return "not included in this build";
 			case Unavailable::NotVulkan: return "requires the Vulkan renderer";
-			case Unavailable::GpuUnsupported: return "requires an Adreno 7xx or newer GPU, or an Adreno 6xx on Turnip";
+			case Unavailable::GpuUnsupported: return "requires an Adreno 7xx or newer GPU, an Adreno 6xx on Turnip, or a Mali GPU on malisx2";
 			case Unavailable::NoDll: return "no Lossless.dll selected";
 			case Unavailable::DllUnreadable: return "the selected file is not a readable DLL";
 			case Unavailable::InitFailed: return "frame generation failed to start on this device";
+			case Unavailable::DeviceLost: return "frame generation made this GPU fail, so it is off for this GPU and driver";
 			default: return "unavailable";
 		}
 	}
@@ -223,14 +274,15 @@ namespace GSLsfg
 				break;
 			case Unavailable::InitFailed:
 				// Split out because the two have different fixes: "no shaders" means update
-				// Lossless Scaling (or says what else stopped them), "failed" means this device or
-				// driver refused.
+				// Lossless Scaling, "failed" means this device or driver refused.
 				if (s_no_shaders.load(std::memory_order_relaxed))
 				{
 					std::unique_lock lock(s_failure_mutex);
 					return s_failure_reason.empty() ? "LSFG: no shaders" : fmt::format("LSFG: no shaders ({})", s_failure_reason);
 				}
 				return "LSFG: failed";
+			case Unavailable::DeviceLost:
+				return "LSFG: off, it made the GPU fail";
 			default:
 				return "LSFG: unavailable";
 		}
@@ -242,8 +294,7 @@ namespace GSLsfg
 		const float fps = s_display_fps.load(std::memory_order_relaxed);
 		if (fps <= 0.0f)
 			return "LSFG: starting";
-		// "LSFG: 60.00 fp16 · 1.23 ms": the display rate, the shader family when it is fp16, and
-		// frame generation's own GPU time per frame.
+		// e.g. "LSFG: 60.00 fp16 · 1.23 ms"; fp16 and the GPU time appear only when known.
 		std::string text = fmt::format("LSFG: {:.2f}", fps);
 		if (s_fp16_active.load(std::memory_order_relaxed))
 			text += " fp16";
@@ -256,6 +307,16 @@ namespace GSLsfg
 	{
 		return GSConfig.LsfgEnabled &&
 			   (GetUnavailableReason() != Unavailable::Available || s_no_headroom.load(std::memory_order_relaxed));
+	}
+
+	bool SwapChainNeedsRebuild(
+		VkPresentModeKHR present_mode, u32 extra_acquirable_images, bool sized_for_frame_generation)
+	{
+		// FIFO_RELAXED is what SelectPresentMode picks for the FIFO that frame generation forces,
+		// where the surface has it. It queues like FIFO, so generated frames are displayed, and a
+		// rebuild would only pick it again.
+		const bool queues = (present_mode == VK_PRESENT_MODE_FIFO_KHR || present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
+		return !queues || (extra_acquirable_images == 0 && !sized_for_frame_generation);
 	}
 } // namespace GSLsfg
 
@@ -318,13 +379,12 @@ namespace GSLsfg
 		};
 		std::vector<GenImage> s_gen_images;
 
-		/// Frame generation on the game's own image (CaptureGameFrame). The game frame is copied
-		/// into s_capture, screen-sized so it never has to be replaced as the game's resolution
-		/// changes: the copy uses its top-left s_capture_extent. That size follows the BIGGEST frame
-		/// seen, so a game switching resolution back and forth doesn't rebuild the passes every
-		/// time; a smaller frame is stretched to it, and the present stretches it back. s_captured
-		/// says this frame's copy is recorded, with where and how the present drew the frame, for
-		/// PresentWithGeneration to repeat on the generated ones.
+		/// The game's own frame (CaptureGameFrame) is copied into s_capture. It is screen-sized so it
+		/// is never replaced when the game's resolution changes; the copy uses its top-left
+		/// s_capture_extent, which follows the biggest frame seen so a game switching resolution
+		/// doesn't rebuild the passes each time. A smaller frame is stretched to it and the present
+		/// stretches it back. s_captured says this frame's copy is recorded, with s_draw_rect and
+		/// s_draw_linear giving how the present drew the frame, for PresentWithGeneration to repeat.
 		GenImage s_capture;
 		VkExtent2D s_capture_extent = {};
 		VkExtent2D s_peak_game = {};
@@ -374,9 +434,8 @@ namespace GSLsfg
 		};
 		std::vector<FrameSlot> s_slots;
 		VkCommandPool s_cmd_pool = VK_NULL_HANDLE;
-		/// For drawing the ImGui overlay onto a generated frame: the GS's own non-clearing pass for
-		/// swap chain images, the one its ImGui pipeline and the images' framebuffers were made with.
-		/// The GS owns it.
+		/// The GS's non-clearing render pass for swap chain images, which its ImGui pipeline and the
+		/// images' framebuffers were made with. Used to draw the overlay onto generated frames. The GS owns it.
 		VkRenderPass s_overlay_pass = VK_NULL_HANDLE;
 		/// One ImGui draw of this frame's overlay, prepared once (PrepareOverlay) and recorded onto
 		/// each generated frame (DrawOverlay).
@@ -391,17 +450,15 @@ namespace GSLsfg
 			s32 vertex_offset;
 		};
 		std::vector<OverlayDraw> s_overlay_draws;
-		/// Descriptor sets per slot for the overlay's textures, one per change of texture between
-		/// draws. The OSD's text is all one font texture; running out only means that frame
-		/// generates from the finished screen instead.
+		/// Descriptor sets per slot for the overlay's textures, one per texture change between draws.
+		/// The OSD is one font texture; running out only makes that frame use the finished screen.
 		constexpr u32 kOverlaySets = 256;
 		/// What frame generation last ran on, for the log: the game's image, or the finished screen.
 		VkExtent2D s_last_run_extent = {};
 		bool s_last_run_game = false;
-		/// LSFG's own GPU time: a timestamp at each end of a frame's command buffer (everything it
-		/// does for that frame, the passes over the real frame and every generated one with its
-		/// copy), read back once the slot's fence has signalled, so it never waits for the GPU.
-		/// Averaged over the display-rate window, for the overlay and the log.
+		/// LSFG's own GPU time: a timestamp at each end of a frame's command buffer, read back once
+		/// the slot's fence has signalled so it never waits on the GPU. Averaged over the display-rate
+		/// window.
 		VkQueryPool s_query_pool = VK_NULL_HANDLE;
 		double s_ns_per_tick = 0.0;
 		u64 s_tick_mask = 0;
@@ -410,6 +467,143 @@ namespace GSLsfg
 		u32 s_gpu_log_windows = 0;
 
 		u64 s_frame_index = 0;
+
+		// Pacing. Under FIFO the generated frames and the real one go out on consecutive refreshes,
+		// so where the panel refreshes more than twice per game frame (a 30 fps game on a 120 Hz
+		// panel) they showed for one refresh and three. Each present now carries a desired display
+		// time on an even grid: the real frames one game frame apart, the generated ones evenly
+		// between. SurfaceFlinger holds a buffer until its time.
+		//
+		// The grid sits `lead` after the frame is handed over. It has to cover LSFG's GPU work and
+		// the compositor's own delay, or every time is already gone when the buffer is looked at
+		// and the frames go out back to back as before. Both differ by device and by game, so lead
+		// is learned from the display's report of past frames, judged over a window of them so a
+		// single hitch moves nothing: many frames shown more than a refresh late raise it by a
+		// refresh; otherwise it comes down by the time most frames sat finished before the
+		// compositor took them (presentMargin), keeping half a refresh in hand.
+		u64 s_pace_last_ns = 0;        // when the previous real frame was handed over
+		double s_pace_period_ns = 0.0; // smoothed time between real frames; 0 = not paced
+		u64 s_pace_real_ns = 0;        // desired display time given to the previous real frame
+		u32 s_pace_id = 0;             // presentID of the last timed present
+		u64 s_pace_refresh_ns = 0;     // the panel's refresh period
+		u64 s_pace_lead_ns = 0;
+		static constexpr u32 kPaceWindow = 120;
+		u64 s_pace_margin[kPaceWindow];    // presentMargin of the window's frames
+		u32 s_pace_window_n = 0, s_pace_window_late = 0;
+		u32 s_pace_late = 0, s_pace_seen = 0; // for the log line
+		u64 s_pace_log_ns = 0, s_pace_log_margin = 0;
+
+		u64 MonotonicNs()
+		{
+			// The clock desiredPresentTime is in.
+			timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			return static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+		}
+
+		void ResetPacing()
+		{
+			s_pace_last_ns = 0;
+			s_pace_period_ns = 0.0;
+			s_pace_real_ns = 0;
+			s_pace_refresh_ns = 0;
+			s_pace_lead_ns = 0;
+			s_pace_window_n = s_pace_window_late = 0;
+			s_pace_late = s_pace_seen = 0;
+			s_pace_log_ns = s_pace_log_margin = 0;
+		}
+
+		/// Reads back when earlier timed presents reached the screen and moves lead to match.
+		void LearnLead(VkSwapchainKHR swap_chain, u64 now)
+		{
+			static constexpr u64 kMaxLeadNs = 100'000'000;
+			VkPastPresentationTimingGOOGLE past[16];
+			u32 count = static_cast<u32>(std::size(past));
+			const VkResult res = vkGetPastPresentationTimingGOOGLE(s_vk_device, swap_chain, &count, past);
+			if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+				return;
+			for (u32 i = 0; i < count; i++)
+			{
+				const VkPastPresentationTimingGOOGLE& t = past[i];
+				if (t.desiredPresentTime == 0 || t.actualPresentTime == 0)
+					continue;
+				s_pace_seen++;
+				// Shown on the first refresh at or after its time is on time.
+				const s64 late = static_cast<s64>(t.actualPresentTime - t.desiredPresentTime);
+				if (late > static_cast<s64>(s_pace_refresh_ns + 1'000'000))
+				{
+					s_pace_late++;
+					s_pace_window_late++;
+				}
+				s_pace_margin[s_pace_window_n++] = t.presentMargin;
+				if (s_pace_window_n < kPaceWindow)
+					continue;
+
+				// One window: a tenth of the frames, the ones with least to spare, set the margin.
+				std::sort(s_pace_margin, s_pace_margin + kPaceWindow);
+				const u64 margin = s_pace_margin[kPaceWindow / 10];
+				s_pace_log_margin = margin;
+				if (s_pace_window_late > kPaceWindow / 50)
+					s_pace_lead_ns += s_pace_refresh_ns;
+				else if (margin > s_pace_refresh_ns / 2)
+					s_pace_lead_ns -= std::min<u64>(margin - s_pace_refresh_ns / 2, std::min<u64>(s_pace_lead_ns, 4'000'000));
+				else if (margin == 0)
+					s_pace_lead_ns -= std::min<u64>(s_pace_lead_ns, 500'000); // no margin reported: walk down until late
+				s_pace_lead_ns = std::clamp(s_pace_lead_ns, s_pace_refresh_ns, kMaxLeadNs);
+				s_pace_window_n = s_pace_window_late = 0;
+			}
+			if (now - s_pace_log_ns >= 10'000'000'000ull)
+			{
+				if (s_pace_log_ns != 0)
+					Console.WriteLn("LSFG pacing: lead %.1f ms, margin %.1f ms, refresh %.2f ms, %u of %u frames late.",
+						s_pace_lead_ns / 1e6, s_pace_log_margin / 1e6, s_pace_refresh_ns / 1e6, s_pace_late, s_pace_seen);
+				s_pace_log_ns = now;
+				s_pace_late = s_pace_seen = 0;
+			}
+		}
+
+		/// Desired display times for this frame's `count` presents, the last being the real frame.
+		/// False when the frame is not paced (the first frame, after a pause or a hitch).
+		bool PaceFrame(VkSwapchainKHR swap_chain, u32 count, u64* times)
+		{
+			const u64 now = MonotonicNs();
+			if (s_pace_refresh_ns == 0)
+			{
+				VkRefreshCycleDurationGOOGLE refresh = {};
+				if (vkGetRefreshCycleDurationGOOGLE(s_vk_device, swap_chain, &refresh) != VK_SUCCESS ||
+					refresh.refreshDuration == 0)
+					return false;
+				s_pace_refresh_ns = refresh.refreshDuration;
+				s_pace_lead_ns = 3 * s_pace_refresh_ns;
+			}
+			LearnLead(swap_chain, now);
+
+			const u64 interval = s_pace_last_ns ? now - s_pace_last_ns : 0;
+			s_pace_last_ns = now;
+			if (interval < 4'000'000 || interval > 100'000'000)
+			{
+				s_pace_period_ns = 0.0;
+				s_pace_real_ns = 0;
+				return false;
+			}
+			s_pace_period_ns = s_pace_period_ns > 0.0 ?
+				s_pace_period_ns + (static_cast<double>(interval) - s_pace_period_ns) / 8.0 :
+				static_cast<double>(interval);
+
+			const double step = s_pace_period_ns / count;
+			const double aim = static_cast<double>(now + s_pace_lead_ns);
+			double first = s_pace_real_ns ? static_cast<double>(s_pace_real_ns) + step : 0.0;
+			// Already past, or a whole game frame ahead: start the grid again from now. A frame that
+			// is merely close keeps its time; if it misses, it slips one refresh and the grid holds.
+			if (first < static_cast<double>(now) || first > aim + s_pace_period_ns)
+				first = aim;
+			else
+				first += (aim - first) / 16.0; // follow the game's clock and lead slowly
+			for (u32 i = 0; i < count; i++)
+				times[i] = static_cast<u64>(first + step * i);
+			s_pace_real_ns = times[count - 1];
+			return true;
+		}
 
 		// The one-second display-rate window. Reset with everything else in Shutdown so a stale
 		// number cannot outlive the session it came from.
@@ -497,13 +691,12 @@ namespace GSLsfg
 			return capacity != 0;
 		}
 
-		/// This frame's ImGui overlay, for the generated frames: the game image they are made from has
-		/// none, so each gets it drawn on top afresh, exactly as GSDeviceVK::RenderImGui drew it on the
-		/// real frame. Nothing is stepped: the draw data ImGui::Render made for this frame is valid until
-		/// the next ImGuiManager::NewFrame, which comes after this present. It is copied into the slot's
-		/// own buffers, because the GS reclaims its stream buffers when ITS frame is done, which can be
-		/// before this slot is. False when there is something to draw and it can't be, and frame
-		/// generation then works on the finished screen, where the GS drew the overlay itself.
+		/// Prepares this frame's ImGui overlay to be drawn on each generated frame, since the game image
+		/// they are made from has none. The draw data stays valid until the next ImGuiManager::NewFrame,
+		/// which comes after this present, but it is copied into the slot's own buffers because the GS
+		/// reclaims its stream buffers when ITS frame is done, which can be before this slot is.
+		/// False when there is something to draw and it can't be; frame generation then works on the
+		/// finished screen, where the GS drew the overlay itself.
 		bool PrepareOverlay(FrameSlot& slot)
 		{
 			s_overlay_draws.clear();
@@ -601,9 +794,9 @@ namespace GSLsfg
 			return true;
 		}
 
-		/// Draws the prepared overlay onto swap chain image `index`, which must be in
-		/// COLOR_ATTACHMENT_OPTIMAL, and leaves it there. The state RenderImGui draws in: the present
-		/// pass's full-screen viewport, a scissor per draw, the linear sampler.
+		/// Draws the prepared overlay into `framebuffer`'s swap chain image, which must be in
+		/// COLOR_ATTACHMENT_OPTIMAL and is left there. Uses the state RenderImGui draws in: a
+		/// full-screen viewport, a scissor per draw, the linear sampler.
 		void DrawOverlay(VkCommandBuffer cmd, VkFramebuffer framebuffer, const FrameSlot& slot)
 		{
 			GSDeviceVK* const dev = GSDeviceVK::GetInstance();
@@ -784,9 +977,8 @@ namespace GSLsfg
 					return false;
 			}
 
-			// The game frame is copied into this (CaptureGameFrame), and frame generation copies it out
-			// again at the start of its passes. Not fatal: without it frame generation works on the
-			// finished screen, as it always did.
+			// The game frame is copied into this (CaptureGameFrame). Not fatal: without it frame
+			// generation works on the finished screen.
 			{
 				VkImageCreateInfo ici = {};
 				ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -805,10 +997,9 @@ namespace GSLsfg
 					Console.Warning("LSFG: no image for the game frame; generating from the finished screen.");
 			}
 
-			// The ImGui overlay on generated frames, drawn with the GS's ImGui pipeline in the GS's own
-			// pass for swap chain images (the same key GSTextureVK::GetFramebuffer builds with). Not
-			// fatal either: without it the game's own image is not used while the overlay has
-			// something on screen, and generation works on the finished screen then.
+			// The overlay is drawn with the GS's ImGui pipeline in the GS's own pass for swap chain
+			// images (the same key GSTextureVK::GetFramebuffer builds with). Not fatal either: without
+			// it, generation works on the finished screen while the overlay is up.
 			s_overlay_pass = dev->GetImGuiPipeline() != VK_NULL_HANDLE ?
 								 dev->GetRenderPass(s_format, VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_LOAD,
 									 VK_ATTACHMENT_STORE_OP_STORE) :
@@ -830,9 +1021,9 @@ namespace GSLsfg
 			if (s_overlay_pass == VK_NULL_HANDLE)
 				Console.Warning("LSFG: can't draw the overlay on generated frames; the finished screen is used while it is up.");
 
-			// Two timestamps per slot for frame generation's own GPU time, where the graphics queue
-			// keeps them (the same test GSDeviceVK makes for its GPU timing). Without, there is
-			// simply no number on the overlay.
+			// Two timestamps per slot for frame generation's GPU time, if the graphics queue supports
+			// them (the same test GSDeviceVK makes for its GPU timing). Without them the overlay
+			// shows no time.
 			const VkPhysicalDeviceLimits& limits = dev->GetDeviceProperties().limits;
 			u32 family_count = 0;
 			vkGetPhysicalDeviceQueueFamilyProperties(dev->GetPhysicalDevice(), &family_count, nullptr);
@@ -892,6 +1083,7 @@ namespace GSLsfg
 		s_fps_window_start = 0;
 		s_fps_real = 0;
 		s_fps_generated = 0;
+		ResetPacing();
 	}
 
 	bool Initialize(VKSwapChain* swap_chain, u32 multiplier)
@@ -905,7 +1097,9 @@ namespace GSLsfg
 
 		multiplier = std::clamp<u32>(multiplier, 2, 4);
 		const u8 flow_scale_percent = std::clamp<u8>(GSConfig.LsfgFlowScale, 25, 100);
-		const VkExtent2D extent = {swap_chain->GetWidth(), swap_chain->GetHeight()};
+		// The swap chain IMAGE size: generated frames are copied into the images, which a 90/270
+		// pre-rotation creates with the window's axes swapped.
+		const VkExtent2D extent = {swap_chain->GetImageWidth(), swap_chain->GetImageHeight()};
 		const VkFormat format = swap_chain->GetTextureFormat();
 
 		if (s_active && extent.width == s_extent.width && extent.height == s_extent.height &&
@@ -917,6 +1111,27 @@ namespace GSLsfg
 		}
 
 		Shutdown();
+
+		// The swap chain must already suit frame generation. GSDeviceVK rebuilds it for that at the
+		// start of a present, before it acquires an image (see SwapChainNeedsRebuild). Initialize
+		// used to do the rebuild itself, called from EndPresent between recording the present and
+		// submitting it: that destroyed the swap chain images, views and semaphores the recording
+		// command buffer still used, which crashed the Qualcomm driver in vkEndCommandBuffer and
+		// Turnip in its queue submit.
+		if (SwapChainNeedsRebuild(swap_chain->GetPresentMode(), swap_chain->GetExtraAcquirableImages(),
+				swap_chain->IsSizedForFrameGeneration()))
+		{
+			return false;
+		}
+
+		// Built for frame generation, and the driver still gave no image to spare. Checked before
+		// anything is allocated, since every frame asks again; logged once.
+		if (swap_chain->GetExtraAcquirableImages() == 0)
+		{
+			if (!s_no_headroom.exchange(true, std::memory_order_relaxed))
+				Console.Error("LSFG: the display cannot spare an image for generated frames.");
+			return false;
+		}
 
 		s_vk_device = dev->GetDevice();
 		s_extent = extent;
@@ -970,45 +1185,6 @@ namespace GSLsfg
 		s_frame_index = 0;
 		s_active = true;
 		s_init_failed.store(false, std::memory_order_relaxed);
-
-		// ★ The swap chain only asks for the extra images frame generation needs when
-		// GSConfig.LsfgEnabled was true AT CREATION (see VKSwapChain::CreateSwapChain). Enabling
-		// LSFG per-game turns it on LONG after that -- observed 17 seconds after the swap chain
-		// was built -- so the chain was sized without the extra image, GetExtraAcquirableImages()
-		// is 0, and every generation is silently skipped while this function still reports
-		// "active". Display rate then reads exactly the real rate forever, with nothing anywhere
-		// admitting why.
-		//
-		// Rebuild it now that the setting is actually on. Same size, so this is only about the
-		// image count. If the driver still will not give us headroom, say so rather than claiming
-		// to be running.
-		//
-		// And rebuild it when it is not FIFO. CreateSwapChain forces FIFO for frame generation, but
-		// again only when it was on AT CREATION. With vsync off the chain is MAILBOX with three
-		// images; on a driver whose minimum is two that already leaves one spare, so the check
-		// above never fired and generation ran in MAILBOX, where the real frame presented right
-		// after each generated one replaces it: every generated frame paid for, none displayed.
-		// (ARMSX3 hit the same in its a909a0d3a.)
-		if (swap_chain->GetExtraAcquirableImages() == 0 || swap_chain->GetPresentMode() != VK_PRESENT_MODE_FIFO_KHR)
-		{
-			Console.WriteLn("LSFG: swap chain has no spare images or is not FIFO; rebuilding it.");
-			// Scale passed through explicitly: ResizeSwapChain defaults it to 1.0, which would
-			// silently drop a non-default surface scale while we are only after the image count.
-			if (!swap_chain->ResizeSwapChain(swap_chain->GetWidth(), swap_chain->GetHeight(),
-					swap_chain->GetScale()) ||
-				swap_chain->GetExtraAcquirableImages() == 0)
-			{
-				Console.Error("LSFG: the display cannot spare an image for generated frames.");
-				s_no_headroom.store(true, std::memory_order_relaxed);
-				s_active = false;
-				DestroyResources();
-				s_frame_gen.reset();
-				s_allocator.reset();
-				s_device.reset();
-				s_vk_device = VK_NULL_HANDLE;
-				return false;
-			}
-		}
 		s_no_headroom.store(false, std::memory_order_relaxed);
 
 		Console.WriteLn("LSFG: frame generation active (%ux, %ux%u).", multiplier, extent.width, extent.height);
@@ -1026,8 +1202,8 @@ namespace GSLsfg
 			return;
 
 		// The biggest frame seen, shrunk to fit the screen: past the screen's size there is nothing
-		// to gain, and following the biggest rather than the current one keeps a game that switches
-		// resolution from rebuilding the passes every time it does.
+		// to gain, and following the biggest rather than the current frame avoids rebuilding the
+		// passes whenever the game switches resolution.
 		s_peak_game.width = std::max(s_peak_game.width, static_cast<u32>(game_w));
 		s_peak_game.height = std::max(s_peak_game.height, static_cast<u32>(game_h));
 		const float fit = std::min({1.0f, static_cast<float>(s_extent.width) / static_cast<float>(s_peak_game.width),
@@ -1035,9 +1211,9 @@ namespace GSLsfg
 		const VkExtent2D extent = {std::max(1u, static_cast<u32>(static_cast<float>(s_peak_game.width) * fit)),
 			std::max(1u, static_cast<u32>(static_cast<float>(s_peak_game.height) * fit))};
 
-		// The last reader of this image was frame generation, in an earlier submission; a barrier's
-		// first scope takes in everything earlier in submission order, which is what orders this
-		// write after that read. The old contents are not wanted.
+		// The last reader of this image was frame generation, in an earlier submission. A barrier's
+		// first scope covers everything earlier in submission order, which orders this write after
+		// that read. The old contents are not wanted.
 		TransitionImage(cmd, *s_capture.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
 			VK_ACCESS_TRANSFER_WRITE_BIT);
 		VkImageBlit blit = {};
@@ -1064,8 +1240,8 @@ namespace GSLsfg
 	bool PresentWithGeneration(
 		VkQueue present_queue, VKSwapChain* swap_chain, VkSemaphore render_finished, bool frame_has_new_content)
 	{
-		// Consumed on every call, generating or not, so a copy made for a frame that ends up declined
-		// can never be read as a later frame's.
+		// Consumed on every call, generating or not, so a copy from a declined frame is never read
+		// as a later frame's.
 		const bool captured = std::exchange(s_captured, false);
 
 		if (!s_active || !swap_chain || !s_frame_gen)
@@ -1083,7 +1259,7 @@ namespace GSLsfg
 
 		// A resize between Initialize and here would have us reading mismatched extents. Decline
 		// the frame; the caller presents normally and the next Initialize picks up the new size.
-		if (swap_chain->GetWidth() != s_extent.width || swap_chain->GetHeight() != s_extent.height)
+		if (swap_chain->GetImageWidth() != s_extent.width || swap_chain->GetImageHeight() != s_extent.height)
 		{
 			NoteFramesDisplayed(1, 0);
 			return false;
@@ -1119,7 +1295,6 @@ namespace GSLsfg
 			}
 		}
 		vkResetFences(s_vk_device, 1, &slot.fence);
-		// The slot's last frame is finished, so its timestamps are ready: no wait.
 		if (slot.timed)
 		{
 			u64 ticks[2] = {};
@@ -1132,8 +1307,6 @@ namespace GSLsfg
 			slot.timed = false;
 		}
 
-		// The game's own image, when this frame's overlay can be drawn onto each generated frame; the
-		// finished screen, which has the overlay, when it can't.
 		const bool game_res = captured && PrepareOverlay(slot);
 
 		const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -1150,9 +1323,8 @@ namespace GSLsfg
 		const Vulkan::vk::CommandBuffer cmdbuf{slot.cmd};
 		if (game_res)
 		{
-			// The game's own frame, copied by CaptureGameFrame in this frame's command buffer. This
-			// barrier extends the render-finished wait, which covers only colour-attachment output,
-			// to the copy frame generation begins with, and makes the captured frame visible to it.
+			// The render-finished wait covers only colour-attachment output; this barrier extends it
+			// to the copy frame generation begins with and makes the captured frame visible to it.
 			TransitionImage(slot.cmd, *s_capture.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 			s_frame_gen->Process(*s_device, cmdbuf, *s_capture.image, s_gen_images[0].view, s_capture_extent,
@@ -1169,10 +1341,9 @@ namespace GSLsfg
 			// Process only null-checks the view (Eden uses it as a capability probe) — the presented
 			// frame is COPIED into the chain, never written through a view. Hand it one of ours.
 			//
-			// The last argument is the size the game was really drawn at, which the automatic flow scale
-			// (the default, 100%) compares with the screen, so the optical flow runs at about the detail
-			// the frame has. It was passed the screen size, the ratio was always 1, and the default was
-			// the most expensive setting there is. The frame just presented is the GS device's current.
+			// The last argument must be the size the game was drawn at, not the screen's: the automatic
+			// flow scale compares it with the screen so the optical flow runs at about the detail the
+			// frame has. The frame just presented is the GS device's current.
 			VkExtent2D guest_extent = s_extent;
 			if (const GSTexture* const current = g_gs_device->GetCurrent())
 				guest_extent = {static_cast<u32>(current->GetWidth()), static_cast<u32>(current->GetHeight())};
@@ -1183,10 +1354,8 @@ namespace GSLsfg
 		s_last_run_game = game_res;
 		s_fp16_active.store(s_frame_gen->UsingFp16(), std::memory_order_relaxed);
 
-		// Frame generation turned itself off: its shaders could not be loaded or built. That used
-		// to be silent, the overlay reading the real rate as if all were well (#626, an Adreno 650
-		// under Turnip). Say why, once, on the overlay and in the log, and let the settings screen
-		// report it as the failure it is.
+		// Frame generation turned itself off: its shaders could not be loaded or built. Say why, once,
+		// on the overlay and in the log, and let the settings screen report it as a failure.
 		if (s_frame_gen->IsUnavailable() && !s_no_shaders.load(std::memory_order_relaxed))
 		{
 			const char* why = s_frame_gen->UnavailableReason();
@@ -1252,9 +1421,8 @@ namespace GSLsfg
 
 			if (game_res)
 			{
-				// Generated at the game's size: put it on screen the way the real frame went, the same
-				// scaled blit into the same rectangle, on black where the frame doesn't reach (the
-				// acquired image holds whatever it last showed).
+				// Generated at the game's size: blit it into the rectangle the real frame went to, on
+				// black where the frame doesn't reach (the acquired image holds whatever it last showed).
 				const auto edge = [](float v, u32 limit) {
 					return static_cast<s32>(std::clamp<long>(std::lround(v), 0, static_cast<long>(limit)));
 				};
@@ -1290,7 +1458,6 @@ namespace GSLsfg
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 			}
 
-			// The overlay on top, afresh: the game image had none.
 			const VkFramebuffer overlay_fb = (game_res && !s_overlay_draws.empty()) ?
 												 swap_chain->GetTexture(image_index)->GetFramebuffer(false) :
 												 VK_NULL_HANDLE;
@@ -1355,10 +1522,20 @@ namespace GSLsfg
 		// 4. Generated frames first — they sit between the previous real frame and this one, so
 		//    they display first. Presents issued on one queue are processed in call order, which
 		//    is what puts them on screen in that order without a semaphore between them.
+		u64 times[VideoCore::FrameGen::MAX_GENERATIONS + 1] = {};
+		const bool paced = GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_google_display_timing &&
+			vkGetRefreshCycleDurationGOOGLE && vkGetPastPresentationTimingGOOGLE &&
+			PaceFrame(swap_chain->GetSwapChain(), static_cast<u32>(acquired) + 1u, times);
+		VkPresentTimeGOOGLE present_time = {};
+		const VkPresentTimesInfoGOOGLE present_times = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, nullptr, 1, &present_time};
+		const void* present_next = paced ? &present_times : nullptr;
+
 		u32 presented_generated = 0;
 		for (size_t i = 0; i < acquired; i++)
 		{
-			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &slot.done_sems[i], 1,
+			present_time.presentID = ++s_pace_id;
+			present_time.desiredPresentTime = times[i];
+			const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, present_next, 1, &slot.done_sems[i], 1,
 				swap_chain->GetSwapChainPtr(), &acquired_index[i], nullptr};
 			// ★ VK_SUBOPTIMAL_KHR IS A SUCCESS CODE — the frame WAS presented. Treating it as
 			// failure broke nothing visible and made the overlay lie: the generated frame reached
@@ -1371,8 +1548,11 @@ namespace GSLsfg
 			presented_generated++;
 		}
 
-		// 5. The real frame goes out last, after whatever generated frames made it.
-		const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+		// 5. The real frame goes out last, after whatever generated frames made it. If one failed,
+		//    the real frame keeps its time: the grid stays even and the slot simply shows longer.
+		present_time.presentID = ++s_pace_id;
+		present_time.desiredPresentTime = times[acquired];
+		const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, present_next, 1,
 			&slot.done_sems[acquired], 1, swap_chain->GetSwapChainPtr(), &real_index, nullptr};
 		swap_chain->ResetImageAcquireResult();
 		vkQueuePresentKHR(present_queue, &present);

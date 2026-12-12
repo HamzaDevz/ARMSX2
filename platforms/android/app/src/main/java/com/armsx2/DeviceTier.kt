@@ -10,9 +10,9 @@ import android.os.Build
  * junk value falls back to a conservative assumption (NOT low-end) so we never
  * hobble a capable device on a bad read.
  *
- * The tier is only ever a *hint* — it seeds first-run wizard defaults and the
- * one-tap "Low-End" preset. Users can always override in Settings, so a false
- * negative just means "no auto-help offered", never a hard cap.
+ * The tier is only ever a *hint* — it seeds first-run wizard defaults.
+ * Users can always override in Settings, so a false negative just means
+ * "no auto-help offered", never a hard cap.
  */
 object DeviceTier {
     /** CPU core count reported by the runtime. Clamped to a sane 1..64 range;
@@ -22,14 +22,6 @@ object DeviceTier {
     } catch (_: Throwable) {
         8
     }
-
-    /** MTVU (multi-threaded VU1) is a win only when there are spare cores to run
-     *  VU1 on its own thread. On 4-core / big.LITTLE budget SoCs it can cost more
-     *  than it saves (EE<->VU1 sync + thread hop), so we gate the *default* on a
-     *  6-core minimum. This does NOT change the persisted Settings default (which
-     *  would bleed into existing users' saved configs) — it's applied only in
-     *  first-run wizard defaults and the Low-End preset. */
-    fun mtvuDefault(): Boolean = coreCount() >= 6
 
     /** Total physical RAM in bytes, or Long.MAX_VALUE if it can't be read (so a
      *  bad read never trips the low-RAM branch). */
@@ -54,7 +46,7 @@ object DeviceTier {
     /**
      * Heuristic: a device is "low-end" for PS2 emulation when ANY of:
      *   - the OS flags it as a low-RAM device (isLowRamDevice), OR
-     *   - it has fewer than 6 CPU cores (no headroom for MTVU + GS thread), OR
+     *   - it has fewer than 6 CPU cores (no headroom for the VU1 and GS threads), OR
      *   - it has under ~4 GB total RAM.
      *
      * Deliberately OR-ed and lenient: on any probe failure the individual

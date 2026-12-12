@@ -12,11 +12,14 @@
 #include "ImGui/FullscreenUIShot.h"
 #include "MTGS.h"
 #include "PerformanceMetrics.h"
+#include "Placement/ThreadObserver.h"
 #include "SaveState.h"
+#include "SIO/Pad/PadScript.h"
 #include "PINE.h"
 #include "VMManager.h"
 #include "vtlb.h"
 #include "common/Error.h"
+#include "common/FileSystem.h"
 #include "common/FPControl.h"
 #include "common/MemorySettingsInterface.h"
 #include "common/SettingsInterface.h"
@@ -26,6 +29,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <span>
 #include <sys/types.h>
 #include <thread>
@@ -221,12 +225,24 @@ namespace PINEServer
 		MsgGSDump = 0x14, /**< Records a GS dump of the next N frames. */
 		MsgGetEffectiveSetting = 0x15, /**< Reads what a setting is actually running as. */
 
-		// Big Picture from outside, for an agent with no monitor (see ImGui/FullscreenUIShot.h).
+		// Big Picture from outside, for scripted clients with no display (see ImGui/FullscreenUIShot.h).
 		// All work with no VM running. Each replies [u32 size][JSON, NUL-terminated]:
 		// {"ok":true,...} or {"ok":false,"error":"..."}; a malformed request fails the command.
 		MsgUIScreenshot = 0x16, /**< [u32 path_len][path .png][u32 settle_frames] Draws that many frames, writes the next; needs --headless. */
 		MsgUIOpenPage = 0x17, /**< [u32 name_len][name] Opens a Big Picture page, e.g. "settings:graphics". */
 		MsgUIWaitFrames = 0x18, /**< [u32 frames][u32 timeout_ms] Waits for that many presents (0 ms = 30 s). */
+
+		// Pad input (SIO/Pad/PadScript.h): states take effect at a vsync, counted in emulated frames. Each replies
+		// [u32 size][JSON, NUL-terminated] with "ok" and, when it is false, an "error". A truncated request fails
+		// the command.
+		MsgPadSet = 0x19, /**< [u32 len][text] "<pad> <buttons> [<lx> <ly> <rx> <ry>]" holds a pad, "<pad> release" lets go. */
+		MsgPadScript = 0x1A, /**< [u8 action][u8 source][u32 len][bytes] action 0 stop, 1 start, 2 start at the next savestate load; source 0 text, 1 file path. */
+		MsgPadRecord = 0x1B, /**< [u8 action][u8 pad mask][u32 len][path] action 0 stop, 1 start, 2 start at the next savestate load; mask 0 is every DualShock 2. */
+		MsgPadStatus = 0x1C, /**< The frame count since the last savestate load, the script, the recording and the held pads. */
+
+		// Thread observation and forced placement (Placement/ThreadObserver.h). [u32 len][text]: "trace on|off",
+		// "window", "mask <thread> <hex>", "helpers <hex>", "clear [<thread>|helpers]". Replies [u32 size][JSON].
+		MsgPlacement = 0x1D,
 
 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
 	};
@@ -355,6 +371,41 @@ namespace PINEServer
 	}
 
 	/**
+	 * What BuildStatsJson reads on the GS thread: the texture cache's memory and the device's name and driver.
+	 * Written by the GS thread, read by the PINE thread, under `mutex`.
+	 */
+	struct GSThreadStats
+	{
+		std::mutex mutex;
+		bool have = false;
+		std::string gs_memory;
+		std::string device_name;
+		std::string driver_info;
+		/// A refresh is queued and has not run yet.
+		std::atomic<bool> pending{false};
+	};
+	static GSThreadStats s_gs_stats;
+
+	/// On the GS thread.
+	static void SampleGSThreadStats()
+	{
+		SmallString memory;
+		GSgetMemoryStats(memory);
+		std::string name, info;
+		if (g_gs_device)
+		{
+			name = g_gs_device->GetName();
+			info = g_gs_device->GetDriverInfo();
+		}
+		std::unique_lock lock(s_gs_stats.mutex);
+		s_gs_stats.gs_memory.assign(memory.view());
+		s_gs_stats.device_name = std::move(name);
+		s_gs_stats.driver_info = std::move(info);
+		s_gs_stats.have = true;
+		s_gs_stats.pending.store(false, std::memory_order_release);
+	}
+
+	/**
 	 * Builds the host-side statistics document. Called on the PINE thread.
 	 *
 	 * PerformanceMetrics and g_perfmon are plain scalar reads -- racy against the GS
@@ -365,12 +416,11 @@ namespace PINEServer
 	 */
 	static std::string BuildStatsJson()
 	{
-		SmallString gs_memory;
 		// Device identity is the axis nearly every mobile GPU bug turns on, so a stats
 		// blob without it is not attributable to a driver. Adreno tiers run drivers
 		// (Mesa Turnip vs Qualcomm proprietary) that behave oppositely for fbfetch and
 		// push descriptors, so the driver string matters more than the device name.
-		std::string device_name, driver_info;
+		std::string gs_memory, device_name, driver_info;
 		if (MTGS::IsOpen())
 		{
 			// The MTGS ring is single-producer: m_WritePos is owned by the EE/CPU
@@ -379,21 +429,46 @@ namespace PINEServer
 			// producer that races the EE thread's own ring writes, desyncing the
 			// pending-packet count. That lost-wakeup-deadlocks the EE thread (parked in
 			// WaitGS waiting for empty) against the GS thread (asleep in WaitForWork on
-			// no work). Marshal onto the CPU thread first -- the legitimate producer --
-			// and block until the GS-owned sample has been gathered.
-			Host::RunOnCPUThread(
-				[&gs_memory, &device_name, &driver_info]() {
-					MTGS::RunOnGSThread([&gs_memory, &device_name, &driver_info]() {
-						GSgetMemoryStats(gs_memory);
-						if (g_gs_device)
-						{
-							device_name = g_gs_device->GetName();
-							driver_info = g_gs_device->GetDriverInfo();
-						}
-					});
-					MTGS::WaitGS(false);
-				},
-				true);
+			// no work). Marshal onto the CPU thread first -- the legitimate producer.
+			//
+			// Only the first query waits for the sample. Waiting on every one held the EE
+			// thread until the GS thread had drained its whole queue, every time a client
+			// polled (twice a second), which can make a frame late. After the first, a query
+			// queues the next sample and answers with the last one.
+			bool have;
+			{
+				std::unique_lock lock(s_gs_stats.mutex);
+				have = s_gs_stats.have;
+			}
+			if (!have)
+			{
+				Host::RunOnCPUThread(
+					[]() {
+						MTGS::RunOnGSThread(SampleGSThreadStats);
+						MTGS::WaitGS(false);
+					},
+					true);
+			}
+			else if (!s_gs_stats.pending.exchange(true, std::memory_order_acq_rel))
+			{
+				Host::RunOnCPUThread([]() {
+					if (MTGS::IsOpen())
+						MTGS::RunOnGSThread(SampleGSThreadStats);
+					else
+						s_gs_stats.pending.store(false, std::memory_order_release);
+				});
+			}
+			std::unique_lock lock(s_gs_stats.mutex);
+			gs_memory = s_gs_stats.gs_memory;
+			device_name = s_gs_stats.device_name;
+			driver_info = s_gs_stats.driver_info;
+		}
+		else
+		{
+			// The next renderer may be another device.
+			std::unique_lock lock(s_gs_stats.mutex);
+			s_gs_stats.have = false;
+			s_gs_stats.pending.store(false, std::memory_order_release);
 		}
 		// Newlines and quotes would break the JSON; GetDriverInfo() is multi-line on Vulkan.
 		const auto sanitize = [](std::string& s) {
@@ -455,7 +530,7 @@ namespace PINEServer
 			// Whether the two-object split actually engaged, which the BackThreadMode setting
 			// alone does not tell you -- it downgrades to lockstep on an unsupported config.
 			// True is also what makes gs_back_thread_* worth reading next to gs_thread_*.
-			gs_memory.view(), PerformanceMetrics::GetFrameNumber(), GSHasFrontParser() ? "true" : "false",
+			gs_memory, PerformanceMetrics::GetFrameNumber(), GSHasFrontParser() ? "true" : "false",
 			Pcsx2Config::GSOptions::GetRendererName(EmuConfig.GS.Renderer), device_name, driver_info);
 	}
 
@@ -476,6 +551,64 @@ namespace PINEServer
 			out.push_back(c);
 		}
 		return out;
+	}
+
+	/**
+	 * Appends [u32 size][str, NUL-terminated] to the reply. False if it does not fit.
+	 */
+	static bool AppendStringReply(std::vector<u8>& ret_buffer, u32& ret_cnt, u32 buf_cnt, u32 buf_size, const std::string& str)
+	{
+		const u32 size = static_cast<u32>(str.size()) + 1;
+		if (!SafetyChecks(buf_cnt, 0, ret_cnt, size + 4, buf_size))
+			return false;
+		ToResultVector(ret_buffer, size, ret_cnt);
+		ret_cnt += 4;
+		memcpy(&ret_buffer[ret_cnt], str.c_str(), size);
+		ret_cnt += size;
+		return true;
+	}
+
+	static std::string PadErrorJson(std::string_view error)
+	{
+		return fmt::format("{{\"ok\":false,\"error\":\"{}\"}}", JsonEscape(error));
+	}
+
+	/**
+	 * MsgPadScript after its header: starts or stops a script. Returns the reply.
+	 */
+	static std::string HandlePadScript(u8 action, u8 source, std::string data)
+	{
+		if (action == 0)
+		{
+			PadScript::StopScript();
+			return "{\"ok\":true}";
+		}
+		if (action > 2 || source > 1)
+			return PadErrorJson("bad action or source");
+
+		std::string text;
+		if (source == 1)
+		{
+			std::optional<std::string> contents = FileSystem::ReadFileToString(data.c_str());
+			if (!contents.has_value())
+				return PadErrorJson(fmt::format("cannot read '{}'", data));
+			text = std::move(*contents);
+		}
+		else
+		{
+			text = std::move(data);
+		}
+
+		std::vector<PadScript::Event> events;
+		std::string error;
+		if (!PadScript::ParseScript(text, &events, &error))
+			return PadErrorJson(error);
+
+		const size_t count = events.size();
+		const u32 last_frame = events.empty() ? 0 : events.back().frame;
+		PadScript::StartScript(std::move(events), action == 2);
+		return fmt::format("{{\"ok\":true,\"events\":{},\"last_frame\":{},\"start\":\"{}\"}}", count, last_frame,
+			action == 2 ? "savestate load" : "next vsync");
 	}
 
 	/**
@@ -1251,6 +1384,92 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
 				ret_cnt += 4;
 				memcpy(&ret_buffer[ret_cnt], reply.c_str(), size);
 				ret_cnt += size;
+				break;
+			}
+			case MsgPadSet:
+			{
+				std::string text;
+				if (!ReadLengthPrefixedString(buf, buf_cnt, buf_size, &text)) [[unlikely]]
+					goto error;
+
+				u8 pad = 0;
+				std::optional<PadScript::PadFrame> state;
+				std::string parse_error;
+				std::string reply;
+				if (PadScript::ParsePadCommand(text, &pad, &state, &parse_error))
+				{
+					PadScript::SetPad(pad, state);
+					reply = "{\"ok\":true}";
+				}
+				else
+				{
+					reply = PadErrorJson(parse_error);
+				}
+				if (!AppendStringReply(ret_buffer, ret_cnt, buf_cnt, buf_size, reply)) [[unlikely]]
+					goto error;
+				break;
+			}
+			case MsgPadScript:
+			{
+				if (!SafetyChecks(buf_cnt, 2, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u8 action = FromSpan<u8>(buf, buf_cnt);
+				const u8 source = FromSpan<u8>(buf, buf_cnt + 1);
+				buf_cnt += 2;
+				std::string data;
+				if (!ReadLengthPrefixedString(buf, buf_cnt, buf_size, &data)) [[unlikely]]
+					goto error;
+
+				const std::string reply = HandlePadScript(action, source, std::move(data));
+				if (!AppendStringReply(ret_buffer, ret_cnt, buf_cnt, buf_size, reply)) [[unlikely]]
+					goto error;
+				break;
+			}
+			case MsgPadRecord:
+			{
+				if (!SafetyChecks(buf_cnt, 2, ret_cnt, 0, buf_size)) [[unlikely]]
+					goto error;
+				const u8 action = FromSpan<u8>(buf, buf_cnt);
+				const u8 mask = FromSpan<u8>(buf, buf_cnt + 1);
+				buf_cnt += 2;
+				std::string path;
+				if (!ReadLengthPrefixedString(buf, buf_cnt, buf_size, &path)) [[unlikely]]
+					goto error;
+
+				std::string reply;
+				if (action == 0)
+				{
+					reply = PadScript::StopRecording();
+				}
+				else if (action > 2 || path.empty())
+				{
+					reply = PadErrorJson("bad action, or no path");
+				}
+				else
+				{
+					std::string record_error;
+					reply = PadScript::StartRecording(path, mask, action == 2, &record_error) ?
+								fmt::format("{{\"ok\":true,\"path\":\"{}\",\"start\":\"{}\"}}", JsonEscape(path),
+									action == 2 ? "savestate load" : "next vsync") :
+								PadErrorJson(record_error);
+				}
+				if (!AppendStringReply(ret_buffer, ret_cnt, buf_cnt, buf_size, reply)) [[unlikely]]
+					goto error;
+				break;
+			}
+			case MsgPadStatus:
+			{
+				if (!AppendStringReply(ret_buffer, ret_cnt, buf_cnt, buf_size, PadScript::StatusJson())) [[unlikely]]
+					goto error;
+				break;
+			}
+			case MsgPlacement:
+			{
+				std::string text;
+				if (!ReadLengthPrefixedString(buf, buf_cnt, buf_size, &text)) [[unlikely]]
+					goto error;
+				if (!AppendStringReply(ret_buffer, ret_cnt, buf_cnt, buf_size, ThreadObserver::HandleCommand(text))) [[unlikely]]
+					goto error;
 				break;
 			}
 			case MsgGSDump:

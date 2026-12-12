@@ -43,8 +43,7 @@ class Ps2Save internal constructor(
  * bytes of ECC that follow each 512-byte page) or a PCSX2 folder card. Read-only and defensive: a
  * card that is unformatted, truncated or corrupt yields what it can, or nothing, and never throws.
  *
- * Images are read a page at a time rather than whole: a 128 MB card is a real thing people have,
- * and loading one into a phone's heap to find a few icons would be absurd.
+ * Images are read a page at a time rather than whole, since a card image can be 128 MB.
  */
 object Ps2MemoryCard {
     private const val MAGIC = "Sony PS2 Memory Card Format "
@@ -53,13 +52,39 @@ object Ps2MemoryCard {
     private const val MODE_EXISTS = 0x8000
     private const val MODE_DIR = 0x0020
     private const val MODE_FILE = 0x0010
+    private const val MODE_PROTECTED = 0x0008
+    private const val MODE_PS1 = 0x1000
+
+    /** A save folder's attributes when its card has no record of them: there, readable, writable, a folder. */
+    private const val MODE_DEFAULT_DIR = 0x8427
 
     /** An open card. Its saves read their files from it, so use them before closing it. */
     interface Card : Closeable {
         fun saves(): List<Ps2Save>
+
+        /** The space left for saves, in KB, as the console counts it; null when it can't be read. */
+        fun freeKb(): Long? = null
+
+        /** What the Browser's Information shows of save [folder]; null when it can't be read. */
+        fun info(folder: String): SaveInfo? = null
     }
 
-    /** Opens the card at [file], or null when it is not a card that can be read. */
+    /**
+     * A save as the Browser's Information gives it: its size in KB as the card's file system
+     * counts it (each file in whole 1 KB clusters, its folder's entries two to a cluster), and its
+     * folder's attributes.
+     */
+    class SaveInfo(val sizeKb: Long, val mode: Int) {
+        /** Copying it is refused (a game set it so). */
+        val protected: Boolean get() = mode and MODE_PROTECTED != 0
+
+        /** PS1 data kept on a PS2 card. */
+        val ps1: Boolean get() = mode and MODE_PS1 != 0
+    }
+
+    /** What the Browser's Information shows of save [folder] on [file]; opens the card and closes it again. */
+    fun saveInfo(file: File, folder: String): SaveInfo? = runCatching { open(file)?.use { it.info(folder) } }.getOrNull()
+
     fun open(file: File): Card? = runCatching {
         when {
             file.isDirectory -> FolderCard(file)
@@ -68,8 +93,11 @@ object Ps2MemoryCard {
         }
     }.getOrNull()
 
-    /** The saves on [file], read in one go; convenient when nothing else from the card is needed. */
+    /** The names of the save folders on [file]; opens the card and closes it again. */
     fun saveNames(file: File): List<String> = open(file)?.use { card -> card.saves().map { it.folder } }.orEmpty()
+
+    /** The space left on [file] for saves, in KB; opens the card and closes it again. */
+    fun freeKb(file: File): Long? = runCatching { open(file)?.use { it.freeKb() } }.getOrNull()
 
     /** A PCSX2 folder card: one directory per save, plus the core's own bookkeeping files. */
     private class FolderCard(private val dir: File) : Card {
@@ -83,8 +111,51 @@ object Ps2MemoryCard {
                 )
             }
 
+        /**
+         * A folder card's space as the file card it stands for would have it: the 8 MB card's
+         * allocatable clusters less what its saves take (each file in whole 1 KB clusters, each
+         * folder's entries two to a cluster).
+         */
+        override fun freeKb(): Long {
+            fun used(d: File): Long {
+                val kids = d.listFiles()?.filterNot { it.name.startsWith("_pcsx2") }.orEmpty()
+                var n = (kids.size + 2 + 1L) / 2
+                for (k in kids) n += if (k.isDirectory) used(k) else (k.length() + 1023) / 1024
+                return n
+            }
+            return (FOLDER_ALLOC_CLUSTERS - used(dir) - BIOS_UNCOUNTED_KB).coerceAtLeast(0)
+        }
+
+        override fun info(folder: String): SaveInfo? {
+            val save = File(dir, folder).takeIf { it.isDirectory } ?: return null
+            fun clusters(d: File): Long {
+                val kids = d.listFiles()?.filterNot { it.name.startsWith("_pcsx2") }.orEmpty()
+                var n = (kids.size + 2 + 1L) / 2
+                for (k in kids) n += if (k.isDirectory) clusters(k) else (k.length() + 1023) / 1024
+                return n
+            }
+            // The core keeps each folder's own entry (its attributes first, little-endian) beside its files.
+            val meta = File(save, "_pcsx2_meta_directory")
+            val mode = runCatching {
+                if (!meta.isFile) null else meta.inputStream().use { input ->
+                    val b = ByteArray(4)
+                    if (input.read(b) == 4) u16(b, 0) else null
+                }
+            }.getOrNull() ?: MODE_DEFAULT_DIR
+            return SaveInfo(clusters(save), mode)
+        }
+
         override fun close() = Unit
     }
+
+    /** An 8 MB card's allocatable clusters, as a formatted card's superblock gives them. */
+    private const val FOLDER_ALLOC_CLUSTERS = 8135L
+
+    /**
+     * What the BIOS leaves out when it counts an 8 MB card's free space: it shows 7,998 KB on a card it
+     * has just formatted, where 8,134 clusters are free, and the same 136 less on every card after.
+     */
+    private const val BIOS_UNCOUNTED_KB = 136L
 
     private class ImageCard(
         private val raf: RandomAccessFile,
@@ -92,6 +163,7 @@ object Ps2MemoryCard {
         private val pagesPerCluster: Int,
         private val clustersPerCard: Int,
         private val allocOffset: Int,
+        private val allocEnd: Int,
         private val rootCluster: Int,
         private val ifcList: IntArray,
     ) : Card {
@@ -184,6 +256,30 @@ object Ps2MemoryCard {
                 }
         }.getOrDefault(emptyList())
 
+        override fun info(folder: String): SaveInfo? = runCatching {
+            val rootCount = entries(rootCluster, 1).firstOrNull()?.length ?: return null
+            val dir = entries(rootCluster, rootCount).drop(2)
+                .firstOrNull { it.mode and MODE_EXISTS != 0 && it.mode and MODE_DIR != 0 && it.name == folder } ?: return null
+            val files = entries(dir.cluster, dir.length).drop(2).filter { it.mode and MODE_EXISTS != 0 && it.mode and MODE_FILE != 0 }
+            val size = files.sumOf { (it.length + 1023L) / 1024L } + (dir.length + 1L) / 2L
+            SaveInfo(size, dir.mode)
+        }.getOrNull()
+
+        /**
+         * Clusters of the allocatable area whose FAT entry is not in use, in KB, as the BIOS shows them:
+         * on an 8 MB card it leaves [BIOS_UNCOUNTED_KB] of them out of its count.
+         */
+        override fun freeKb(): Long? {
+            if (allocEnd !in 1..clustersPerCard) return null
+            var free = 0L
+            for (rel in 0 until allocEnd) {
+                val e = fat(rel) ?: return null
+                if (e and 0x80000000.toInt() == 0) free++
+            }
+            val kb = free * clusterSize / 1024
+            return if (allocEnd.toLong() == FOLDER_ALLOC_CLUSTERS) (kb - BIOS_UNCOUNTED_KB).coerceAtLeast(0) else kb
+        }
+
         override fun close() = raf.close()
 
         companion object {
@@ -211,6 +307,7 @@ object Ps2MemoryCard {
                         pagesPerCluster = ppc,
                         clustersPerCard = clusters,
                         allocOffset = u32(sb, 0x34),
+                        allocEnd = u32(sb, 0x38),
                         rootCluster = u32(sb, 0x3C),
                         ifcList = IntArray(32) { u32(sb, 0x50 + it * 4) },
                     )

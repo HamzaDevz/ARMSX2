@@ -122,10 +122,14 @@ void recSYSCALL()
 		const u8 call = v1 < 0 ? static_cast<u8>(0u - static_cast<u32>(v1)) : g_cpuConstRegs[3].UC[0];
 		if (Interp::SyscallReadsOnlyCallNumber(call))
 		{
+			recSyscallPushPair(pc);
 			recBranchCallNoGprWrite(Interp::SYSCALL, 1u << 3);
 			return;
 		}
 	}
+	// A call into the kernel: its ERET returns to pc (the next instruction)
+	// through the pair pushed here.
+	recSyscallPushPair(pc);
 	recBranchCall(Interp::SYSCALL);
 }
 
@@ -203,9 +207,15 @@ static void recVBC2F()
 		SaveBranchState();
 		recompileNextInstruction(true, false);
 	}
+	// Both arms charge the full accrual: SetBranchImm's scaleblockcycles_clear
+	// consumes s_nBlockCycles, and the swapped path has no LoadBranchState to
+	// restore it.
+	const u32 fork_cycles = s_nBlockCycles;
 	SetBranchImm(branchTo);
 
 	recBindBC2Label();
+	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -228,9 +238,15 @@ static void recVBC2T()
 		SaveBranchState();
 		recompileNextInstruction(true, false);
 	}
+	// Both arms charge the full accrual: SetBranchImm's scaleblockcycles_clear
+	// consumes s_nBlockCycles, and the swapped path has no LoadBranchState to
+	// restore it.
+	const u32 fork_cycles = s_nBlockCycles;
 	SetBranchImm(branchTo);
 
 	recBindBC2Label();
+	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{

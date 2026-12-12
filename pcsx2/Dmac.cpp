@@ -4,6 +4,8 @@
 #include "Common.h"
 #include "Hardware.h"
 #include "MTVU.h"
+#include "IopThread/IopThreadVm.h"
+#include "Sif.h"
 
 #include "IPU/IPUdma.h"
 #include "ps2/HwInternal.h"
@@ -220,6 +222,27 @@ static __ri void DmaExec( void (*func)(), u32 mem, u32 value )
 	{
 		const uint channel = ChannelNumber(mem);
 
+		// A stop of a SIF channel is the BIOS's sceSifSetDma making room for its next transfer: see SyncIopForSifChannelStop.
+		if (chcr.STR == 0 && (channel == DMAC_SIF0 || channel == DMAC_SIF1) &&
+			IopThread::SyncIopForSifChannelStop(channel == DMAC_SIF0 ? 0 : 1))
+		{
+			// A transfer the IOP finished on the way has its completion scheduled, a few cycles ahead: deliver it now, the stop would cancel it.
+			if (cpuRegs.interrupt & (1u << channel))
+			{
+				cpuClearInt(channel);
+				if (channel == DMAC_SIF0)
+					EEsif0Interrupt();
+				else
+					EEsif1Interrupt();
+			}
+			if (!reg.chcr.STR)
+			{
+				// Nothing is running any more, so the write lands on an idle channel.
+				reg.chcr.set(chcr._u32);
+				return;
+			}
+		}
+
 		//As the manual states "Fields other than STR can only be written to when the DMA is stopped"
 		//Also "The DMA may not stop properly just by writing 0 to STR"
 		//So the presumption is that STR can be written to (ala force stop the DMA) but nothing else
@@ -240,6 +263,15 @@ static __ri void DmaExec( void (*func)(), u32 mem, u32 value )
 			{
 				cpuClearInt( 11 );
 				QueuedDMA._u16 &= ~(1 << 11); //Clear any queued DMA requests for this channel
+			}
+			else if (channel == DMAC_SIF0 || channel == DMAC_SIF1)
+			{
+				// The stop ends the EE side of the transfer, as a pump that finds STR clear would. Left busy, a pump the IOP
+				// starts after the restart, before the EE's own pump, would carry the restarted chain to its end, and the EE's
+				// pump would then open it again and read past it.
+				_sif& sif = (channel == DMAC_SIF0) ? sif0 : sif1;
+				sif.ee.busy = false;
+				sif.ee.end = false;
 			}
 
 			cpuClearInt( channel );
@@ -284,14 +316,23 @@ static __ri void DmaExec( void (*func)(), u32 mem, u32 value )
 template< uint page >
 __fi u32 dmacRead32( u32 mem )
 {
-	// Fixme: OPH hack. Toggle the flag on GIF_STAT access. (rama)
-	if ((CHECK_OPHFLAGHACK) && (page << 12) == (mem & (0xf << 12)) && (mem == GIF_STAT))
+	if ((page << 12) == (mem & (0xf << 12)) && (mem == GIF_STAT))
 	{
-		static unsigned counter = 1;
-		if (++counter == 8)
-			counter = 2;
-		// Set OPH and APATH from counter, cycling paths and alternating OPH
-		return (gifRegs.stat._u32 & ~(7 << 9)) | ((counter & 1) ? (counter << 9) : 0);
+		// P2Q and P3Q are the GIF unit's own record of a refused path 2 or 3 transfer. The
+		// register never shows them: on an SCPH-30001 a path 2 or path 3 transfer that waits
+		// leaves both clear (its data shows in FQC). P1Q does show for a waiting path 1.
+		const u32 stat = gifRegs.stat._u32 & ~((1u << 6) | (1u << 7));
+
+		// Fixme: OPH hack. Toggle the flag on GIF_STAT access. (rama)
+		if (CHECK_OPHFLAGHACK)
+		{
+			static unsigned counter = 1;
+			if (++counter == 8)
+				counter = 2;
+			// Set OPH and APATH from counter, cycling paths and alternating OPH
+			return (stat & ~(7 << 9)) | ((counter & 1) ? (counter << 9) : 0);
+		}
+		return stat;
 	}
 
 	return psHu32(mem);

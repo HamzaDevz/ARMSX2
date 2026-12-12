@@ -9,6 +9,24 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -211,12 +229,16 @@ internal object SettingsControllerNav {
     private val selectedId = mutableStateOf<String?>(null)
 
     /** How many screens laid out in side-by-side columns are up (the texture and patch managers),
-     *  held through [ColumnControllerNav]. While any is, and no modal owns input, Up/Down keep to
-     *  the selection's column and Left/Right reach the next column even where nothing sits level
-     *  with the selection; otherwise a two-column screen walked up and down both columns
-     *  interleaved, and Left/Right did nothing. A count, so two such screens overlapping in a
-     *  transition cannot switch it off for each other. */
+     *  counted through [ColumnControllerNav]. While any is up and no modal owns input, Up/Down stay
+     *  in the selection's column and Left/Right reach the next column even where nothing sits level
+     *  with the selection. A count, so two such screens overlapping in a transition cannot switch
+     *  it off for each other. */
     internal var columnScreens = 0
+
+    /** How many of those keep Up/Down in the column even at its end (RetroAchievements: its options
+     *  and its game list scroll apart, and stepping off the end of one into the other read as the
+     *  pad wandering). Left/Right still cross. */
+    internal var strictColumnScreens = 0
     val selectedIndex = mutableIntStateOf(-1)
     val scrollVelocity = mutableFloatStateOf(0f)
 
@@ -285,12 +307,13 @@ internal object SettingsControllerNav {
      *  content it belongs to comes a moment later (the Icon Museum's panel, once its icons have
      *  loaded). The modal opens on [fallback] meanwhile, and [id] takes over when it registers,
      *  as long as the selection is still on [fallback]. */
-    private class LateFocus(val layer: String, val id: String, val fallback: String?)
+    private class LateFocus(val layer: String?, val id: String, val fallback: String?)
     private var lateFocus: LateFocus? = null
 
     /** For PadModal: [id], the focus [layer] asked for on open, is not there yet. Select it when
-     *  it registers, unless the pad has moved by then. */
-    fun focusWhenRegistered(layer: String, id: String) {
+     *  it registers, unless the pad has moved by then. A null [layer] is the base screen's (the
+     *  in-game menu reopening on the control it was left on). */
+    fun focusWhenRegistered(layer: String?, id: String) {
         lateFocus = LateFocus(layer, id, selectedId.value)
     }
 
@@ -298,8 +321,11 @@ internal object SettingsControllerNav {
         registry.remove(id)
         positions.remove(id)
         widths.remove(id)
+        // Handing the selection to the first control scrolls the page there. With the pad driving
+        // that keeps it somewhere reachable; under touch it only flung the page to the top when a
+        // tapped row went away, so the selection is dropped instead.
         if (selectedId.value == id)
-            selectedId.value = orderedIds().firstOrNull()
+            selectedId.value = if (com.armsx2.ui.common.PadInput.active.value) orderedIds().firstOrNull() else null
         selectedIndex.intValue = orderedIds().indexOf(selectedId.value)
     }
 
@@ -345,6 +371,21 @@ internal object SettingsControllerNav {
      *  fires as the modal appears, and a nav click there sounds like a press the user didn't
      *  make. */
     fun selectFirstInLayer(sfx: Boolean = false): Boolean = selectEdgeOfLayer(first = true, sfx = sfx)
+
+    /** Highlight the first item of the active layer whose top is in view between [top] and [bottom]
+     *  (root coordinates), else the first item. Stepping into a scrolled pane lands on what is
+     *  already on screen: its first row would scroll the page back up to it, losing the place the
+     *  pane was left at. */
+    fun selectFirstVisibleInLayer(top: Float, bottom: Float, sfx: Boolean = false): Boolean {
+        val ids = orderedIds()
+        val index = ids.indexOfFirst { id -> positions[id]?.first?.let { it >= top && it < bottom } == true }
+        if (index < 0) return selectEdgeOfLayer(first = true, sfx = sfx)
+        val changed = selectedId.value != ids[index]
+        selectedId.value = ids[index]
+        selectedIndex.intValue = index
+        if (changed && sfx) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
+        return true
+    }
 
     /** True when a registered item in the active layer is currently highlighted —
      *  i.e. the registry "lane" owns D-pad focus (used by the home screen to split
@@ -395,14 +436,15 @@ internal object SettingsControllerNav {
         val columns = columnScreens > 0 && activeLayer == null
         // In a column layout, Up/Down look in the selection's own column first: the controls whose
         // width overlaps its width. Only when that column has nothing more that way do they look
-        // everywhere, as before, so a column's end is never a dead end.
+        // everywhere, as before, so a column's end is never a dead end; on a strict screen it is.
         val curWidth = curId?.let { widths[it] } ?: 0f
         val inColumn = { id: String, p: Pair<Float, Float> ->
             val w = widths[id] ?: 0f
             p.second < cx + curWidth && cx < p.second + w
         }
+        val strict = columns && strictColumnScreens > 0 && dy != 0
         val target = (if (columns && dy != 0) spatialTarget(dx, dy, cy, cx, rowTol, all.filter { (id, p) -> inColumn(id, p) }) else null)
-            ?: spatialTarget(dx, dy, cy, cx, rowTol, all)
+            ?: (if (strict) null else spatialTarget(dx, dy, cy, cx, rowTol, all))
             // Left/Right with nothing level with the selection: in a column layout, the nearest
             // control that way, the closest in height first.
             ?: if (columns && dx != 0) {
@@ -547,12 +589,17 @@ internal fun ControllerAutoScroll(scroll: ScrollState) {
 }
 
 /** Marks the calling screen as laid out in side-by-side columns for the controller, for as long as
- *  it is composed (see [SettingsControllerNav.columnScreens]). */
+ *  it is composed (see [SettingsControllerNav.columnScreens]). [strict]: Up/Down never leave the
+ *  column (see [SettingsControllerNav.strictColumnScreens]). */
 @Composable
-internal fun ColumnControllerNav() {
-    DisposableEffect(Unit) {
+internal fun ColumnControllerNav(strict: Boolean = false) {
+    DisposableEffect(strict) {
         SettingsControllerNav.columnScreens++
-        onDispose { SettingsControllerNav.columnScreens-- }
+        if (strict) SettingsControllerNav.strictColumnScreens++
+        onDispose {
+            SettingsControllerNav.columnScreens--
+            if (strict) SettingsControllerNav.strictColumnScreens--
+        }
     }
 }
 
@@ -571,7 +618,24 @@ internal fun Modifier.controllerFocusable(
     onConfirm: (() -> Unit)? = null,
     onLeft: (() -> Unit)? = null,
     onRight: (() -> Unit)? = null,
+    // False for a stop that should not draw the selection ring, such as the paragraphs of an
+    // opened release on the news board, where the card itself carries it
+    ring: Boolean = true,
+    // What the button is called in PS2 Mode's lists, for a button whose id is not its label's key.
+    ps2Label: String? = null,
 ): Modifier = composed {
+    // In PS2 Mode (a settings tab composed for its lists, see Ps2Collector), a button is an item
+    // that does what the button does, named as the button is: by its id, which for most buttons is
+    // its label's key. One that is not named so is left out of the list.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { collector ->
+        val label = ps2Label ?: controllerId?.let { com.armsx2.i18n.I18n.find(it) }
+        if (label == null || onConfirm == null) return@composed Modifier
+        val id = remember { Any() }
+        val node = com.armsx2.ui.ps2.Ps2Node.Action("c$controllerId", label) { onConfirm() }
+        SideEffect { collector.put(id, node) }
+        DisposableEffect(collector) { onDispose { collector.remove(id) } }
+        return@composed Modifier.onGloballyPositioned { collector.place(id, it.positionInRoot().y) }
+    }
     // Which layer this control belongs to is decided by WHERE IT SITS, not by an argument the
     // call site has to remember to pass. That is what lets an unmodified ToggleRow or slider be
     // dropped inside a modal and layer correctly with no plumbing at all.
@@ -641,7 +705,10 @@ internal fun Modifier.controllerFocusable(
             }
         }
         .then(
-            if (focused || selected) {
+            // Only while the pad drives the UI: Compose focus lands on controls by itself (the
+            // first focusable one when the game surface lets go), and under touch a ring there is
+            // a selection nobody made.
+            if (ring && (focused || selected) && com.armsx2.ui.common.PadInput.active.value) {
                 // Driver-safe selection ring: solid inner + translucent outer border. We
                 // deliberately avoid Modifier.shadow with a custom ambient/spot color here —
                 // Adreno / Mali / Turnip drivers frequently ignore the tint and render the
@@ -658,10 +725,22 @@ internal fun Modifier.controllerFocusable(
         .focusable()
 }
 
+/**
+ * Settings that only change how the regular UI looks (its themes, backgrounds and library layout).
+ * PS2 Mode draws the console's own screens, so it leaves these out of its lists; they keep their
+ * values and apply again in the regular UI.
+ */
+@Composable
+fun RegularUiOnly(content: @Composable () -> Unit) {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
+    content()
+}
+
 /** Thin horizontal divider with left-anchored fade. Mirrors InGameOverlay's
  *  MenuDivider so settings rows tie visually into the existing overlay. */
 @Composable
 fun SettingsDivider() {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
     Box(
         Modifier
             .fillMaxWidth()
@@ -693,6 +772,11 @@ fun CollapsibleSection(
     initiallyExpanded: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    // In PS2 Mode: a list of its own, holding the section's rows.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2CollectedSection(c, "c${androidx.compose.runtime.currentCompositeKeyHash}", title, content = content)
+        return
+    }
     var expanded by androidx.compose.runtime.saveable.rememberSaveable(title) {
         mutableStateOf(initiallyExpanded)
     }
@@ -739,6 +823,7 @@ fun CollapsibleSection(
 
 @Composable
 fun HelpText(text: String, modifier: Modifier = Modifier) {
+    if (com.armsx2.ui.ps2.LocalPs2Collector.current != null) return
     Text(
         text = text,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -746,6 +831,35 @@ fun HelpText(text: String, modifier: Modifier = Modifier) {
         lineHeight = 20.sp,
         modifier = modifier.padding(horizontal = 8.dp, vertical = 8.dp),
     )
+}
+
+/**
+ * A tappable label with a line under it saying what it does, reachable with the pad like the
+ * other rows: the microphone's and the EyeToy camera's permission rows, the microphone test.
+ */
+@Composable
+internal fun DescribedActionRow(controllerId: String, label: String, description: String, onClick: () -> Unit) {
+    // PS2 Mode: the action as an item, its words (the microphone test's level) as its value.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(c, com.armsx2.ui.ps2.Ps2Node.Action(controllerId, label, sub = description) { onClick() })
+        return
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(rowAura())
+            .clickable(onClick = onClick)
+            .controllerFocusable(controllerId, onConfirm = onClick)
+            .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column {
+            Text(label, color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        }
+    }
 }
 
 /** Toggle row — label on left, status text on right. Tapping anywhere
@@ -756,9 +870,27 @@ fun ToggleRow(
     value: Boolean,
     description: String? = null,
     field: String? = null,
+    // The controller focus id; pass one where the same label repeats on a screen.
+    focusId: String = label,
     onChange: (Boolean) -> Unit,
 ) {
     val tint = rowTint(field)
+    // In PS2 Mode: a setting with On and Off.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+                title = label,
+                // PS2 Mode plays its own sounds.
+                editor = com.armsx2.ui.ps2.Ps2Editor.Toggle({ value }, onChange),
+                value = { if (value) c.on else c.off },
+                description = description,
+                mark = tint.mark.ps2(),
+            ),
+        )
+        return
+    }
     // Menu SFX: a distinct on/off blip on every flip. Touch, the switch, and the controller's A
     // all route through this, so one wrapper covers every input path.
     val emit: (Boolean) -> Unit = {
@@ -771,9 +903,8 @@ fun ToggleRow(
             .fillMaxWidth()
             .padding(vertical = 5.dp)
             .controllerFocusable(
-                controllerId = "toggle:$label",
-                // Only A flips it: Left/Right are for moving, and on a switch they flipped it by
-                // accident on the way past.
+                controllerId = "toggle:$focusId",
+                // Only A flips it, so Left/Right can move focus past the switch without toggling it.
                 onConfirm = { emit(!value) },
             ),
         shape = RoundedCornerShape(22.dp),
@@ -813,8 +944,9 @@ fun ToggleRow(
 /** Integer slider row — label + current value on top line, custom slim
  *  slider below. Replaces Material3's chunky default with a Canvas-drawn
  *  slider that matches the overlay's thin-line aesthetic: 3dp track,
- *  tick dots at each discrete step, 5dp thumb with a soft halo. Drag
- *  and tap-to-position both update the value.
+ *  tick dots at each discrete step, 5dp thumb with a soft halo. A
+ *  sideways drag moves the value and the arrows step it; a tap on the
+ *  track does nothing (see [DiscreteSlider]).
  *
  *  [onReset], when non-null, puts a Reset chip on the row and wires the controller's
  *  confirm button to it. Pass null when the value already IS the default — "is there
@@ -835,6 +967,29 @@ fun IntSliderRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    // In PS2 Mode: a value moved with Left and Right.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(
+            c,
+            com.armsx2.ui.ps2.Ps2Node.Setting(
+                key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+                title = label,
+                editor = com.armsx2.ui.ps2.Ps2Editor.Range(
+                    min = min.toFloat(),
+                    max = max.toFloat(),
+                    step = com.armsx2.ui.ps2.ps2IntStep(min, max),
+                    get = { value.toFloat() },
+                    set = { v -> onChange(Math.round(v).coerceIn(min, max)) },
+                    format = { v -> valueFormatter(Math.round(v).coerceIn(min, max)) },
+                ),
+                value = { valueFormatter(value) },
+                description = description,
+                mark = tint.mark.ps2(),
+                options = onReset?.let { listOf(com.armsx2.ui.ps2.Ps2Option(com.armsx2.i18n.I18n.get("action.reset")) { it() }) }.orEmpty(),
+            ),
+        )
+        return
+    }
     // Include the call-site composite-key hash so two sliders that happen to share a
     // label (e.g. the OSD-scale and border-scale rows both labelled "UI Size") get
     // DISTINCT registry ids — otherwise one overwrites the other and the controller
@@ -883,12 +1038,9 @@ fun IntSliderRow(
                         )
                     }
                 }
-                Text(
-                    valueFormatter(value),
-                    color = MaterialTheme.colorScheme.primary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                TypeableSliderValue(valueFormatter(value)) { typed ->
+                    sliderStepForTyped(typed, min, max, valueFormatter)?.let { if (it != value) onChangeSfx(it) }
+                }
                 if (onReset != null) {
                     Spacer(Modifier.width(10.dp))
                     // Its own Surface rather than a registry row: the controller reaches
@@ -910,14 +1062,176 @@ fun IntSliderRow(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            DiscreteSlider(
-                value = value,
-                min = min,
-                max = max,
-                onChange = onChangeSfx,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SliderStepArrow(SLIDER_DOWN_GLYPH, str("common.decrease"), enabled = value > min) {
+                    if (value > min) onChangeSfx(value - 1)
+                }
+                DiscreteSlider(
+                    value = value,
+                    min = min,
+                    max = max,
+                    onChange = onChangeSfx,
+                    modifier = Modifier.weight(1f),
+                )
+                SliderStepArrow(SLIDER_UP_GLYPH, str("common.increase"), enabled = value < max) {
+                    if (value < max) onChangeSfx(value + 1)
+                }
+            }
         }
     }
+}
+
+/** A sideways swipe moves to the next or previous tab: [onSwipe] gets 1 for a swipe to the left
+ *  (the next tab) and -1 for one to the right. A slider or a row that scrolls sideways takes the
+ *  drag first and keeps it, and a vertical drag is left to the page's scroll. Once a swipe is ours
+ *  it is consumed, which also stops the row it started on from taking it as a tap. */
+internal fun Modifier.swipeBetweenTabs(onSwipe: (Int) -> Unit): Modifier = composed {
+    val latest by rememberUpdatedState(onSwipe)
+    pointerInput(Unit) {
+        val slop = viewConfiguration.touchSlop
+        val distance = 72.dp.toPx()
+        awaitEachGesture {
+            val pointer = awaitFirstDown(requireUnconsumed = false).id
+            var dx = 0f
+            var dy = 0f
+            var mode = 0 // 0 undecided, 1 a swipe between tabs, 2 someone else's
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Main).changes.firstOrNull { it.id == pointer } ?: break
+                if (!change.pressed) break
+                if (mode == 0 && change.isConsumed) mode = 2
+                val d = change.positionChange()
+                dx += d.x
+                dy += d.y
+                if (mode == 0 && (abs(dx) > slop || abs(dy) > slop)) mode = if (abs(dx) > abs(dy) * 1.5f) 1 else 2
+                if (mode == 1) change.consume()
+            }
+            if (mode == 1 && abs(dx) >= distance) latest(if (dx < 0) 1 else -1)
+        }
+    }
+}
+
+internal const val SLIDER_DOWN_GLYPH = "‹"
+internal const val SLIDER_UP_GLYPH = "›"
+
+/** One step down or up, at either end of a slider's track: landing the thumb on an exact value is
+ *  fiddly on a small screen. Holding the arrow keeps stepping. Not a controller stop of its own,
+ *  since left and right on the slider row already step. */
+@Composable
+internal fun SliderStepArrow(glyph: String, description: String, enabled: Boolean, onStep: () -> Unit) {
+    val latestOnStep by rememberUpdatedState(onStep)
+    val color = MaterialTheme.colorScheme.primary
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown().consume()
+                    latestOnStep()
+                    // A tap is one step; held past the first pause, it steps until released.
+                    var wait = 420L
+                    while (true) {
+                        val released = withTimeoutOrNull(wait) { waitForUpOrCancellation(); true } ?: false
+                        if (released) break
+                        latestOnStep()
+                        wait = 70L
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            glyph,
+            color = if (enabled) color else color.copy(alpha = 0.32f),
+            fontSize = 26.sp,
+            lineHeight = 26.sp,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+/** A slider's value, which can be tapped to type one. [onSubmit] gets the text as typed; the
+ *  slider decides what it means (see [sliderStepForTyped]). */
+@Composable
+internal fun TypeableSliderValue(text: String, onSubmit: (String) -> Unit) {
+    val color = MaterialTheme.colorScheme.primary
+    var editing by remember { mutableStateOf(false) }
+    if (!editing) {
+        Text(
+            text,
+            color = color,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { editing = true }
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        )
+    } else {
+        val start = remember { firstNumberIn(text)?.let(::plainNumber).orEmpty() }
+        var field by remember { mutableStateOf(TextFieldValue(start, TextRange(0, start.length))) }
+        val focus = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        var hadFocus by remember { mutableStateOf(false) }
+        val finish = {
+            if (editing) {
+                editing = false
+                keyboard?.hide()
+                onSubmit(field.text)
+            }
+        }
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        BasicTextField(
+            value = field,
+            onValueChange = { field = it },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { finish() }),
+            textStyle = TextStyle(color = color, fontSize = 17.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.End),
+            cursorBrush = SolidColor(color),
+            modifier = Modifier
+                .width(92.dp)
+                .focusRequester(focus)
+                .onFocusChanged { if (it.isFocused) hadFocus = true else if (hadFocus) finish() }
+                .border(1.5.dp, color, RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/** The first number in a slider label ("59.94 Hz" is 59.94, "2×" is 2), or null for one with
+ *  none ("Off"). A decimal comma counts, since labels are formatted in the user's locale. */
+internal fun firstNumberIn(text: String): Double? =
+    Regex("-?\\d+(?:[.,]\\d+)?").find(text)?.value?.replace(',', '.')?.toDoubleOrNull()
+
+private fun plainNumber(d: Double): String = if (d % 1.0 == 0.0) d.toLong().toString() else d.toString()
+
+/** The step of [min]..[max] whose label shows the number typed, or the closest one, so a value is
+ *  typed in the units the slider shows rather than its internal step. A step labelled without a
+ *  number ("Off", "Unlimited") is chosen by typing its label, or a number past that end. */
+internal fun sliderStepForTyped(typed: String, min: Int, max: Int, format: (Int) -> String): Int? {
+    val text = typed.trim()
+    if (text.isEmpty()) return null
+    val number = firstNumberIn(text)
+        ?: return (min..max).firstOrNull { format(it).equals(text, ignoreCase = true) }
+    var best: Int? = null
+    var bestDistance = Double.MAX_VALUE
+    var lowest = Double.MAX_VALUE
+    var highest = -Double.MAX_VALUE
+    for (step in min..max) {
+        val shown = firstNumberIn(format(step)) ?: continue
+        lowest = minOf(lowest, shown)
+        highest = maxOf(highest, shown)
+        val distance = abs(shown - number)
+        if (distance < bestDistance) { best = step; bestDistance = distance }
+    }
+    if (number < lowest && firstNumberIn(format(min)) == null) return min
+    if (number > highest && firstNumberIn(format(max)) == null) return max
+    return best
 }
 
 /** Custom slim discrete slider. Canvas-drawn so we don't have to fight
@@ -925,7 +1239,7 @@ fun IntSliderRow(
  *  current step, tick dots mark every step in the range, and the active
  *  track fills from min to the current value in PS2 blue. */
 @Composable
-private fun DiscreteSlider(
+internal fun DiscreteSlider(
     value: Int,
     min: Int,
     max: Int,
@@ -1044,14 +1358,12 @@ private fun DiscreteSlider(
                             // the list. The slider value is never modified.
                         }
                         else -> {
-                            // mode == 0: the arbitration loop exited via the !change.pressed
-                            // break (the pointer lifted) before either axis crossed slop. That
-                            // is exactly a clean tap. Because total motion stayed under
-                            // touch-slop it cannot have been the start of a scroll, so it is
-                            // safe to set the value to the tapped position (spec nice-to-have).
-                            if (abs(totalDx) < slop && abs(totalDy) < slop) {
-                                commit(down.position.x + totalDx)
-                            }
+                            // mode == 0: the pointer lifted before either axis crossed slop, a tap.
+                            // A tap leaves the value alone. The touch that stops a scrolling page,
+                            // or one meant for the row beside it, lands here as often as a meant
+                            // one, and would set the setting to wherever it fell, unseen: a Display
+                            // FPS Cap of 1 looks like a broken emulator. A drag moves the value;
+                            // the arrows and the typed value make exact changes.
                         }
                     }
                 }
@@ -1134,6 +1446,10 @@ fun SegmentedRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        ps2Choice(c, label, options, selectedIndex, description, tint, onChange)
+        return
+    }
     // Menu SFX: a select blip when the chosen option changes — covers the chip tap and the
     // controller's confirm/left/right, which all route through onChange.
     val emit: (Int) -> Unit = { com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.SELECT); onChange(it) }
@@ -1229,6 +1545,10 @@ fun SegmentedGridRow(
     onChange: (Int) -> Unit,
 ) {
     val tint = rowTint(field)
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        ps2Choice(c, label, options, selectedIndex, description, tint, onChange)
+        return
+    }
     Box(
         Modifier
             .fillMaxWidth()
@@ -1316,6 +1636,37 @@ fun SegmentedGridRow(
 
 private fun Int.floorMod(modulus: Int): Int =
     if (modulus <= 0) 0 else ((this % modulus) + modulus) % modulus
+
+/** A row of choices, in PS2 Mode: a setting whose value steps through them. */
+@Composable
+private fun ps2Choice(
+    c: com.armsx2.ui.ps2.Ps2Collector,
+    label: String,
+    options: List<String>,
+    selectedIndex: Int,
+    description: String?,
+    tint: RowTint,
+    onChange: (Int) -> Unit,
+) {
+    com.armsx2.ui.ps2.Ps2Collected(
+        c,
+        com.armsx2.ui.ps2.Ps2Node.Setting(
+            key = "c${androidx.compose.runtime.currentCompositeKeyHash}",
+            title = label,
+            editor = com.armsx2.ui.ps2.Ps2Editor.Choice(options, { selectedIndex }, onChange),
+            value = { options.getOrNull(selectedIndex).orEmpty() },
+            description = description,
+            mark = tint.mark.ps2(),
+        ),
+    )
+}
+
+/** An override mark as PS2 Mode carries it: 0 none, 1 the game database's, 2 the player's. */
+internal fun OverrideMark.ps2(): Int = when (this) {
+    OverrideMark.None -> 0
+    OverrideMark.GameDb -> 1
+    OverrideMark.User -> 2
+}
 
 @Composable
 internal fun InfoHint(title: String, message: String) {

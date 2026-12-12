@@ -33,14 +33,17 @@ namespace GSLsfg
 		Available = 0,   ///< usable right now
 		NotCompiledIn,   ///< play flavour, or the library was not fetched
 		NotVulkan,       ///< the OpenGL backend has no AHardwareBuffer path
-		GpuUnsupported,  ///< needs Adreno 7xx or newer, or a 6xx on Turnip
+		GpuUnsupported,  ///< needs Adreno 7xx or newer, a 6xx on Turnip, or a Mali on malisx2
 		NoDll,           ///< the user has not supplied Lossless.dll
 		DllUnreadable,   ///< supplied, but not a PE we can read shaders out of
 		InitFailed,      ///< the library refused to initialise on this device
+		DeviceLost,      ///< the GPU was lost while it ran on this GPU and driver (NoteDeviceLost)
 	};
 
-	/// Why the feature cannot run, evaluated in the order above. Safe to call at any time and
-	/// from any thread; it reads a cached capability verdict rather than touching Vulkan.
+	/// Why the feature cannot run, evaluated in the order above, except that DeviceLost is checked
+	/// right after GpuUnsupported (it is last so the ordinals the settings screen mirrors stay put).
+	/// Safe to call at any time and from any thread; it reads a cached capability verdict rather
+	/// than touching Vulkan.
 	Unavailable GetUnavailableReason();
 
 	/// True only when GetUnavailableReason() == Available.
@@ -57,9 +60,9 @@ namespace GSLsfg
 	/// "LSFG: unavailable" / "failed" / "no shaders" / "starting" / "LSFG: 118.80".
 	std::string GetStatusText();
 
-	/// Frame generation is switched on and something is wrong: unavailable, failed, no shaders,
-	/// or no display image to spare. The overlay shows its line for this even when the rest of the
-	/// overlay is off, since "on but silent" can't be told from "on and broken".
+	/// Frame generation is switched on and not working: unavailable, failed, no shaders, or no
+	/// display image to spare. The overlay shows its line for this even when the rest of the
+	/// overlay is off.
 	bool StatusIsProblem();
 
 	/// Frames reaching the DISPLAY per second — real plus generated — over the last one-second
@@ -70,10 +73,24 @@ namespace GSLsfg
 
 	/// Record what the renderer that just came up can do. Called once from GSDeviceVK::Create so
 	/// the frontend can answer "is this supported" without a device, and so the verdict survives
-	/// into the settings screen after the game stops. `adreno_generation` is 6 for an Adreno 6xx on
-	/// Turnip, 7 for Adreno 7xx, 8
-	/// for 8xx, 0 when the GPU is not an Adreno or was not recognised.
-	void NoteRendererCapability(bool is_vulkan, u32 adreno_generation);
+	/// into the settings screen after the game stops. `gpu_supported` is true for an Adreno 7xx or
+	/// newer, an Adreno 6xx on Turnip, and a Mali on malisx2. `device_id` names the GPU and the
+	/// driver build; NoteDeviceLost keeps its verdict against it.
+	void NoteRendererCapability(bool is_vulkan, bool gpu_supported, std::string device_id);
+
+	/// The GPU was lost while frame generation ran on it. Its compute passes are the likeliest
+	/// cause, so it stays off on this device id from now on, also after the app restarts: the id is
+	/// written to the cache folder. Another GPU or driver build gets a fresh try. Call before the
+	/// device is reopened.
+	void NoteDeviceLost();
+
+	/// The user switched frame generation back on: forget NoteDeviceLost's verdict, in memory and
+	/// on disk, so the next device tries again. Works with no device, from the settings screen.
+	void ForgetDeviceLost();
+
+	/// True when NoteDeviceLost was called for the device id last given to NoteRendererCapability,
+	/// in this run or an earlier one.
+	bool LostDeviceOnThisGpu();
 
 	/// Absolute path to the user-supplied Lossless.dll, or empty when unset. The frontend copies
 	/// the SAF pick into app storage first — the PE is read with ordinary file IO, so a
@@ -91,10 +108,29 @@ namespace GSLsfg
 	/// validate that it IS Lossless Scaling — only that it is a readable PE image.
 	bool LooksLikeLosslessDll(const std::string& path);
 
+	/// Whether a new swap chain should be built for frame generation: FIFO, with its extra images.
+	/// Only when it is switched on AND can run, so a GPU it is unavailable on keeps the user's
+	/// present mode. Needs NoteRendererCapability for this device to have run.
+	bool SwapChainWanted();
+
+	/// Whether a swap chain has to be rebuilt before frame generation can run on it. It needs a
+	/// present mode that queues (FIFO or FIFO_RELAXED: MAILBOX and IMMEDIATE replace each generated
+	/// frame with the real one presented after it) and an image it can acquire on top of the one
+	/// being presented. A chain built while frame generation was off can lack both. A chain built
+	/// for it that still has no spare image is not rebuilt, because the driver has given all it will.
+	///
+	/// GSDeviceVK does the rebuild at the start of a present, before it acquires an image. It is
+	/// not Initialize's job: see there.
+	bool SwapChainNeedsRebuild(
+		VkPresentModeKHR present_mode, u32 extra_acquirable_images, bool sized_for_frame_generation);
+
 	/// Bring the interpolator up against this swapchain. Idempotent: a second call with the same
 	/// swapchain geometry and multiplier is free, and a changed one tears down and rebuilds.
 	/// Returns false and leaves the feature disabled on any error — a failure here must never
 	/// take the renderer down with it.
+	///
+	/// It never rebuilds the swap chain, and returns false while SwapChainNeedsRebuild says the
+	/// chain needs it.
 	bool Initialize(VKSwapChain* swap_chain, u32 multiplier);
 
 	/// Release everything. Safe to call when never initialised. MUST be called before the
@@ -137,13 +173,12 @@ namespace GSLsfg
 	};
 
 	/// Frame generation on the game's own image rather than the finished screen: copies [frame]
-	/// into frame generation's input, shrunk to fit the screen but never grown, so the passes run
-	/// at about the game's resolution, and PresentWithGeneration then puts each generated frame on
-	/// screen with the same scaled blit the real frame got. Recorded into [cmd], the frame's own
-	/// command buffer, where the game texture's layout is tracked: read from frame generation's
-	/// later submission instead, it would not be ordered against the GS drawing into the texture
-	/// again next frame. Only for a present that is nothing but that blit; null [frame] says this
-	/// frame is not, and PresentWithGeneration works on the finished screen as before.
+	/// into frame generation's input, shrunk to fit the screen but never grown, and
+	/// PresentWithGeneration then puts each generated frame on screen with the same scaled blit
+	/// the real frame got. Record into [cmd], the frame's own command buffer: read from frame
+	/// generation's later submission, the copy would not be ordered against the GS drawing into the
+	/// texture again next frame. Pass null [frame] when the present is more than that one blit;
+	/// PresentWithGeneration then works on the finished screen.
 	/// Call AFTER Initialize/Shutdown for the frame, which may replace the image it copies into.
 	void CaptureGameFrame(VkCommandBuffer cmd, const GameFrame* frame);
 } // namespace GSLsfg

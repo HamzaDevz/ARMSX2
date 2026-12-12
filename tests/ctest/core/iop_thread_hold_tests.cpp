@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// The holds around the EE's entries into IOP state, and the demotion of Lockstep to Off at a PS1 mode switch (IOP
-// thread design sections 3.8, 6.2 and 9.6). In Lockstep a hold is only a marker, because the IOP thread is parked
-// whenever the EE runs, so the tests look at the hold depth and the hold counter.
+// The holds around the EE's entries into IOP state, and the demotion of Lockstep to Off at a PS1 mode
+// switch. In Lockstep a hold is only a marker, because the IOP thread is parked whenever the EE runs,
+// so the tests look at the hold depth and the hold counter.
 
 #include "IopThread/IopBridge.h"
 #include "IopThreadTestSupport.h"
@@ -11,8 +11,6 @@
 #include <vector>
 
 using namespace iopt;
-
-// ---------------------------------------------------------------- holds
 
 TEST(IopThreadHolds, AnEmuHoldIsALiveHoldInLockstepAndNothingInOff)
 {
@@ -156,8 +154,6 @@ TEST(IopThreadHolds, OffTakesNoHoldForTheSameAccesses)
 	EXPECT_EQ(IopThread::g_thread.GetStats().hold_markers, before);
 }
 
-// ---------------------------------------------------------------- the PS1 mode switch
-
 namespace
 {
 	int s_cpu_resets = 0;
@@ -178,12 +174,12 @@ TEST(IopThreadPs1Switch, LockstepIsDemotedToOffAndTheThreadStops)
 		EXPECT_EQ(IopThread::GetMode(), IopThreadMode::Off);
 		EXPECT_FALSE(IopThread::g_thread.IsRunning());
 		EXPECT_FALSE(IopThread::LockstepActive());
-		EXPECT_EQ(g_intEventTestShared, cpuEventTestFor(IopThreadMode::Off));
+		EXPECT_EQ(g_eventTestShared, cpuEventTestFor(IopThreadMode::Off));
 		// The hold the switch took is live for the reset that follows it.
 		EXPECT_EQ(IopThread::g_thread.HoldDepth(), 1u);
 	}
 	EXPECT_EQ(IopThread::g_thread.HoldDepth(), 0u);
-	EXPECT_EQ(s_cpu_resets, 1) << "the EE core is asked once to regenerate its dispatcher for Off";
+	EXPECT_EQ(s_cpu_resets, 0) << "the event test follows the mode: the EE core is not reset";
 }
 
 TEST(IopThreadPs1Switch, AnOffVmIsLeftAlone)
@@ -220,8 +216,8 @@ TEST(IopThreadPs1Switch, TheHoldSurvivesTheStopAndTheCountersEndAtZero)
 
 TEST(IopThreadPs1Switch, TheBlankingCallsStillWorkOnTheOldDispatcherAfterTheSwitch)
 {
-	// The EE JIT's dispatcher keeps calling the Lockstep instance until it is regenerated. Its bridge calls
-	// find no thread and apply the item themselves.
+	// An event test of the Lockstep instance that was running at the switch finishes on it. Its bridge
+	// calls find no thread and apply the item themselves.
 	REQUIRE_ARM64_HOST();
 	SettingsGuard guard;
 	StartLockstep();

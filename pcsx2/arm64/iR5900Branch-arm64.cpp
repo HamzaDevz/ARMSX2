@@ -7,6 +7,7 @@
 
 #include "Memory.h" // memRead32 — delay-slot decode in the SL-03 continuation guard
 #include "arm64/iR5900-arm64.h"
+#include "Config.h"
 #include "common/Assertions.h"
 
 namespace a64 = vixl::aarch64;
@@ -320,6 +321,7 @@ static void recBEQ_process(int process)
 
 	recBindBranchLabel();
 	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -383,6 +385,7 @@ static void recBNE_process(int process)
 
 	recBindBranchLabel();
 	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -541,6 +544,7 @@ static void recBranchSingle(a64::Condition skip_cond)
 
 	recBindBranchLabel();
 	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -631,24 +635,38 @@ void recBGEZL() { recBranchSingleLikely(a64::lt); }
  * Branch-and-link: BLTZAL, BGEZAL, BLTZALL, BGEZALL    *
  *********************************************************/
 
+// The taken arm of a branch-and-link is a call: it pushes a call pair, like
+// JAL, so the callee's JR $ra finds it. Not under the Goemon gamefix, where
+// no return pops one.
+static void recBranchLinkTaken(u32 branchTo, u32 link)
+{
+	if (EmuConfig.Gamefixes.GoemonTlbHack)
+		SetBranchImm(branchTo);
+	else
+		SetBranchImmCall(branchTo, link);
+}
+
 static void recBranchLink(bool ltz)
 {
 	u32 branchTo = ((s32)_Imm_ * 4) + pc;
+	const u32 link = pc + 4;
 
 	_eeOnWriteReg(31, 0);
 	_eeFlushAllDirty();
 
 	_deleteEEreg(31, 0);
 	// Store return address directly to memory
-	armAsm->Mov(RXSCRATCH, (u64)(pc + 4));
+	armAsm->Mov(RXSCRATCH, (u64)link);
 	_eeStoreGPRDestReg(31, RXSCRATCH);
 
 	if (GPR_IS_CONST1(_Rs_))
 	{
 		bool taken = ltz ? (g_cpuConstRegs[_Rs_].SD[0] < 0) : (g_cpuConstRegs[_Rs_].SD[0] >= 0);
-		if (!taken) branchTo = pc + 4;
 		recompileNextInstruction(true, false);
-		SetBranchImm(branchTo);
+		if (taken)
+			recBranchLinkTaken(branchTo, link);
+		else
+			SetBranchImm(link);
 		return;
 	}
 
@@ -664,10 +682,11 @@ static void recBranchLink(bool ltz)
 	// consumes s_nBlockCycles, and the swapped path has no LoadBranchState to
 	// restore it — the fallthrough arm would charge the clamped minimum.
 	const u32 fork_cycles = s_nBlockCycles;
-	SetBranchImm(branchTo);
+	recBranchLinkTaken(branchTo, link);
 
 	recBindBranchLabel();
 	s_nBlockCycles = fork_cycles;
+	recEeIssueForkRestored();
 
 	if (!swap)
 	{
@@ -681,12 +700,13 @@ static void recBranchLink(bool ltz)
 static void recBranchLinkLikely(bool ltz)
 {
 	u32 branchTo = ((s32)_Imm_ * 4) + pc;
+	const u32 link = pc + 4;
 
 	_eeOnWriteReg(31, 0);
 	_eeFlushAllDirty();
 
 	_deleteEEreg(31, 0);
-	armAsm->Mov(RXSCRATCH, (u64)(pc + 4));
+	armAsm->Mov(RXSCRATCH, (u64)link);
 	_eeStoreGPRDestReg(31, RXSCRATCH);
 
 	if (GPR_IS_CONST1(_Rs_))
@@ -695,10 +715,10 @@ static void recBranchLinkLikely(bool ltz)
 		if (taken)
 		{
 			recompileNextInstruction(true, false);
-			SetBranchImm(branchTo);
+			recBranchLinkTaken(branchTo, link);
 		}
 		else
-			SetBranchImm(pc + 4);
+			SetBranchImm(link);
 		return;
 	}
 
@@ -706,7 +726,7 @@ static void recBranchLinkLikely(bool ltz)
 
 	SaveBranchState();
 	recompileNextInstruction(true, false);
-	SetBranchImm(branchTo);
+	recBranchLinkTaken(branchTo, link);
 
 	recBindBranchLabel();
 	LoadBranchState();

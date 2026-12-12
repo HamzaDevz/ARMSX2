@@ -18,6 +18,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val PS1_BIOS_ADVICE = "PS1 BIOS files don't work for the PlayStation 2: use a BIOS dumped from a PlayStation 2."
+private const val PS1_BIOS_FILE_ERROR = "This is a PlayStation 1 BIOS. $PS1_BIOS_ADVICE"
+
 data class InstalledBios(
     val file: File,
     val info: BiosInfo,
@@ -127,13 +130,17 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
      * Non-BIOS files are silently skipped (importFile validates via getBiosInfoFromFd); the existing
      * list + "Use selected" UI then lets the user choose between the imported BIOSes.
      */
-    fun importFolder(treeUri: Uri) {
+    fun importFolder(treeUri: Uri) = importFolder(DocumentFile.fromTreeUri(getApplication<Application>(), treeUri))
+
+    /** [importFolder] for a folder already open (a tree, or a path from PS2 Mode's own browser). */
+    fun importFolder(source: DocumentFile?) {
         scope.launch {
             state.value = state.value.copy(busy = true, error = null)
+            var sawPs1 = false
             val imported = withContext(Dispatchers.IO) {
                 val context = getApplication<Application>()
                 var count = 0
-                val children = DocumentFile.fromTreeUri(context, treeUri)?.listFiles()?.filter { it.isFile }.orEmpty()
+                val children = source?.listFiles()?.filter { it.isFile }.orEmpty()
                 // Remember what each BIOS was called in the source folder AND what it ended up
                 // called here: sanitising and de-duplication can rename it, and the siblings below
                 // are matched by stem, so they have to follow the name the file actually got.
@@ -147,13 +154,18 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
                         if (sourceStem != null && target != null) {
                             importedStems[sourceStem] = target.name.substringBeforeLast('.')
                         }
+                    } else if (result.exceptionOrNull()?.message == PS1_BIOS_FILE_ERROR) {
+                        sawPs1 = true
                     }
                 }
                 copyBiosSiblings(context, children, importedStems)
                 count
             }
             if (imported == 0) {
-                state.value = state.value.copy(busy = false, error = "No valid PlayStation 2 BIOS found in that folder.")
+                state.value = state.value.copy(
+                    busy = false,
+                    error = if (sawPs1) "Those are PlayStation 1 BIOS files. $PS1_BIOS_ADVICE" else "No valid PlayStation 2 BIOS found in that folder.",
+                )
             } else {
                 refresh()
             }
@@ -223,7 +235,9 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun importFile(uri: Uri): Result<File> = runCatching {
         val context = getApplication<Application>()
-        val name = DocumentFile.fromSingleUri(context, uri)?.name?.takeIf(String::isNotBlank) ?: "bios.bin"
+        // A file picked by path (PS2 Mode's own browser) has its name in the path.
+        val name = (if (uri.scheme == "file") uri.lastPathSegment else DocumentFile.fromSingleUri(context, uri)?.name)
+            ?.takeIf(String::isNotBlank) ?: "bios.bin"
         // A companion (.mec/.nvm/.rom1/.rom2/.erom) is NOT a BIOS image, so the validation below
         // would reject it — which left anyone whose ROM2 didn't come across in a folder import with
         // no way to add it at all (#540). Accept it on its extension and copy it in verbatim; the
@@ -238,7 +252,11 @@ class BiosManagerViewModel(application: Application) : AndroidViewModel(applicat
             return@runCatching dest
         }
         val descriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open the file.")
-        NativeApp.getBiosInfoFromFd(descriptor.detachFd()) ?: error("Not a valid PlayStation 2 BIOS.")
+        NativeApp.getBiosInfoFromFd(descriptor.detachFd()) ?: run {
+            val ps1 = context.contentResolver.openFileDescriptor(uri, "r")
+                ?.let { NativeApp.isPs1BiosFromFd(it.detachFd()) } == true
+            error(if (ps1) PS1_BIOS_FILE_ERROR else "Not a valid PlayStation 2 BIOS.")
+        }
         val directory = MainActivityRuntime.internalBiosDir(context).apply { mkdirs() }
         val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val target = uniqueFile(directory, safeName)

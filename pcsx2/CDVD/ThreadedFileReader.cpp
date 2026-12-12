@@ -3,6 +3,7 @@
 
 #include "ThreadedFileReader.h"
 #include "Host.h"
+#include "Placement/PlacementApplier.h"
 
 #include "common/Error.h"
 #include "common/HostSys.h"
@@ -55,6 +56,8 @@ size_t ThreadedFileReader::CopyBlocks(void* dst, const void* src, size_t size) c
 
 void ThreadedFileReader::Loop()
 {
+	// The EE thread sleeps on a read this thread has not read ahead: it runs where the EE does, not with the helpers.
+	const Placement::ScopedFollower follow(Placement::Thread::EE);
 	Threading::SetNameOfCurrentThread("ISO Decompress");
 
 	std::unique_lock<std::mutex> lock(m_mtx);
@@ -254,7 +257,7 @@ bool ThreadedFileReader::TryCachedRead(void*& buffer, u64& offset, u32& size, co
 bool ThreadedFileReader::Precache(ProgressCallback* progress, Error* error)
 {
 	CancelAndWaitUntilStopped();
-	progress->SetStatusText(SmallString::from_format(TRANSLATE_FS("CDVD", "Precaching {}..."), Path::GetFileName(m_filename)).c_str());
+	progress->SetStatusText(SmallString::from_format(TRANSLATE_FS("CDVD", "Precaching {}..."), Path::GetDisplayFileName(m_filename)).c_str());
 	return Precache2(progress, error);
 }
 

@@ -12,6 +12,7 @@
 #include "GS/Renderers/SW/GSPerspectivePlane.h"
 #include "GS/GSExtra.h"
 #include "PerformanceMetrics.h"
+#include "Placement/PlacementApplier.h"
 #include "VMManager.h"
 
 #include "common/AlignedMalloc.h"
@@ -1069,7 +1070,7 @@ struct GSTriangleSetup
 
 __noinline static bool SetupTriangle(const GSVertexSW* vertex, const u16* index, const GSVector4& fscissor_y,
 	GSTriangleSetup& out, GSColourWalk& cwalk, int block_width, const GSCoordinateGrain* grain,
-	GSPerspectivePlaneWalk* pwalk, const s32* plane_shift)
+	GSPerspectivePlaneWalk* pwalk, const s32* plane_shift, bool plane_raw_words)
 {
 	GSVector4 y0011 = vertex[index[0]].p.yyyy(vertex[index[1]].p);
 	GSVector4 y1221 = vertex[index[1]].p.yyyy(vertex[index[2]].p).xzzx();
@@ -1197,8 +1198,9 @@ __noinline static bool SetupTriangle(const GSVertexSW* vertex, const u16* index,
 			return f;
 		};
 
-		const float unscale_s = pow2f(-plane_shift[0]);
-		const float unscale_t = pow2f(-plane_shift[1]);
+		// A draw that holds words a scale would destroy carries them unscaled.
+		const float unscale_s = plane_raw_words ? 1.0f : pow2f(-plane_shift[0]);
+		const float unscale_t = plane_raw_words ? 1.0f : pow2f(-plane_shift[1]);
 
 		for (int k = 0; k < 3; k++)
 		{
@@ -1335,7 +1337,8 @@ void GSRasterizer::DrawTriangle(const GSVertexSW* vertex, const u16* index)
 
 	GSTriangleSetup s;
 	if (!SetupTriangle(vertex, index, m_fscissor_y, s, m_local.cwalk, block_width,
-			takes_grain ? &grain : nullptr, takes_plane ? &m_local.pwalk : nullptr, m_local.gd->plane_shift))
+			takes_grain ? &grain : nullptr, takes_plane ? &m_local.pwalk : nullptr, m_local.gd->plane_shift,
+			m_local.gd->plane_raw_words))
 		return;
 
 	for (int n = 0; n < s.nsections; n++)
@@ -1840,6 +1843,10 @@ void GSRasterizer::Flush(const GSVertexSW* vertex, const u16* index, const GSVer
 
 	if (count > 0)
 	{
+		// The edge pass's scanlines read the colour tables the primitive's last row left, without building any.
+		if (edge)
+			GSDrawScanline::CompleteColourWalkTables(m_local);
+
 		SetupPrim(vertex, index, dscan, cwalk_live);
 
 		const GSVertexSW* RESTRICT e = m_edge.buff;
@@ -1891,7 +1898,7 @@ void GSRasterizer::DrawScanline(int pixels, int left, int top, const GSVertexSW&
 	// fractional part included (GSDrawScanline.cpp). Zero tables for a walkless
 	// primitive are already what every row wants.
 	if (m_local.cwalk.live || m_local.cwalk.tables.state != GSColourWalkTablesZero)
-		GSDrawScanline::SetupColourWalkTables(m_local, top);
+		GSDrawScanline::SetupColourWalkTables(m_local, top, left);
 
 	m_draw_scanline(pixels, left, top, scan, m_local);
 }
@@ -1979,22 +1986,17 @@ GSRasterizerList::~GSRasterizerList()
 	_aligned_free(m_scanline);
 }
 
-void GSRasterizerList::OnWorkerStartup(int i, u64 affinity)
+void GSRasterizerList::OnWorkerStartup(int i)
 {
 	Threading::SetNameOfCurrentThread(StringUtil::StdStringFromFormat("GS-SW-%d", i).c_str());
-
-	Threading::ThreadHandle handle(Threading::ThreadHandle::GetForCallingThread());
-	if (affinity != 0)
-	{
-		INFO_LOG("Pinning GS thread {} to CPU {} (0x{:x})", i, std::countr_zero(affinity), affinity);
-		handle.SetAffinity(affinity);
-	}
-
-	PerformanceMetrics::SetGSSWThread(i, std::move(handle));
+	// GS work: the worker runs where the GS thread does, not with the helpers.
+	Placement::FollowThread(Placement::Thread::GSFront);
+	PerformanceMetrics::SetGSSWThread(i, Threading::ThreadHandle::GetForCallingThread());
 }
 
 void GSRasterizerList::OnWorkerShutdown(int i)
 {
+	Placement::UnfollowThread();
 }
 
 void GSRasterizerList::Queue(const GSRingHeap::SharedPtr<GSRasterizerData>& data)
@@ -2109,18 +2111,12 @@ std::unique_ptr<IRasterizer> GSRasterizerList::Create(int threads)
 
 	std::unique_ptr<GSRasterizerList> rl(new GSRasterizerList(threads));
 
-	const std::vector<u32>& procs = VMManager::Internal::GetSoftwareRendererProcessorList();
-	const bool pin = (EmuConfig.EnableThreadPinning && static_cast<size_t>(threads) <= procs.size());
-	if (EmuConfig.EnableThreadPinning && !pin)
-		WARNING_LOG("Not pinning SW threads, we need {} processors, but only have {}", threads, procs.size());
-
 	for (int i = 0; i < threads; i++)
 	{
-		const u64 affinity = pin ? (static_cast<u64>(1u) << procs[i]) : 0;
 		rl->m_r.push_back(std::unique_ptr<GSRasterizer>(new GSRasterizer(&rl->m_ds, i, threads)));
 		auto& r = *rl->m_r[i];
 		rl->m_workers.push_back(std::unique_ptr<GSWorker>(new GSWorker(
-			[i, affinity]() { GSRasterizerList::OnWorkerStartup(i, affinity); },
+			[i]() { GSRasterizerList::OnWorkerStartup(i); },
 			[&r](GSRingHeap::SharedPtr<GSRasterizerData>& item) { r.Draw(*item.get()); },
 			[i]() { GSRasterizerList::OnWorkerShutdown(i); })));
 	}

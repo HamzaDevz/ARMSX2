@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "VuAotBackground.h"
+#include "Placement/PlacementApplier.h"
 
 #include "arm64/AsmHelpers.h"
 #include "common/Assertions.h"
@@ -9,18 +10,9 @@
 
 #include <cstring>
 
-#if defined(__linux__)
-#include <sched.h>
-#include <unistd.h>
-#endif
-
 namespace vuaot::bg
 {
 	namespace a64 = vixl::aarch64;
-
-	//------------------------------------------------------------------
-	// CodeSink
-	//------------------------------------------------------------------
 
 	class CodeSink::Recorder final : public ArmAddressRecorder
 	{
@@ -30,9 +22,9 @@ namespace vuaot::bg
 		{
 		}
 
-		// An address inside the buffer (code or placeholder) is emitted as a full four-halfword
-		// MOVZ/MOVK run, the shape the copy and the patcher look for. Every other address means the
-		// same wherever the code lands and is emitted at its own width, as vixl's Mov would.
+		// An address inside the buffer (code or placeholder) gets a full four-halfword MOVZ/MOVK run,
+		// the shape the copy and the patcher look for. Any other address means the same wherever the
+		// code lands, so it is emitted at its own width, as vixl's Mov would.
 		AddressClass ClassifyAddress(const void* addr) override
 		{
 			AddressClass c;
@@ -56,8 +48,7 @@ namespace vuaot::bg
 
 		void OnBranch(u8* at, const void* target, BranchForm form) override
 		{
-			// (the tier's emitters use B and BL only; a B.cond or CBZ here would need a reach check the
-			// copy cannot make)
+			// Only B and BL are relocatable: a B.cond or CBZ would need a reach check the copy cannot make.
 			if (form != BranchForm::Rel26)
 			{
 				Fail("conditional direct branch emitted");
@@ -108,10 +99,10 @@ namespace vuaot::bg
 		return b >= base_ && b < base_ + kCapacity - kPlaceholderZone;
 	}
 
-	void CodeSink::NoteData64(const u8* at, u64 value)
+	void CodeSink::Note(Fixup::Kind kind, const u8* at)
 	{
 		pxAssert(InCode(at));
-		fixups.push_back({static_cast<u32>(at - base_), Fixup::Data64, 0, value});
+		fixups.push_back({static_cast<u32>(at - base_), kind, 0, 0});
 	}
 
 	void CodeSink::Begin()
@@ -122,6 +113,7 @@ namespace vuaot::bg
 		// The same assembler setup as microVU's (mVUreset's persistent one):
 		// v31 and x17 are not vixl's to borrow.
 		auto* m = new a64::MacroAssembler(base_, kCapacity - kPlaceholderZone);
+		m->SetCPUFeatures(armBaselineCPUFeatures());
 		m->GetScratchVRegisterList()->Remove(31);
 		m->GetScratchRegisterList()->Remove(RSCRATCHADDR.GetCode());
 		masm_ = m;
@@ -149,7 +141,6 @@ namespace vuaot::bg
 
 	bool PatchAbsMov(u32* insn, u64 value)
 	{
-		// movz xN, #imm16 (hw=0) then movk xN, #imm16, lsl 16*i
 		constexpr u32 kOpMask = 0xFF800000u, kMovz = 0xD2800000u, kMovk = 0xF2800000u;
 		for (int i = 0; i < 4; i++)
 		{
@@ -158,6 +149,27 @@ namespace vuaot::bg
 		}
 		for (int i = 0; i < 4; i++)
 			insn[i] = (insn[i] & ~(0xFFFFu << 5)) | (static_cast<u32>((value >> (16 * i)) & 0xFFFFu) << 5);
+		return true;
+	}
+
+	bool PatchPlaceStub(u32* insn, u32 word)
+	{
+		// movz wN, #imm16 ; movk wN, #imm16, lsl 16
+		if ((insn[0] & 0xFFE00000u) != 0x52800000u || (insn[1] & 0xFFE00000u) != 0x72A00000u || ((insn[0] ^ insn[1]) & 31))
+			return false;
+		insn[0] = (insn[0] & ~(0xFFFFu << 5)) | ((word & 0xFFFFu) << 5);
+		insn[1] = (insn[1] & ~(0xFFFFu << 5)) | ((word >> 16) << 5);
+		return true;
+	}
+
+	bool PatchSlotMovz(u32* insn, u32 add)
+	{
+		if ((*insn & 0xFFE00000u) != 0x52800000u)
+			return false;
+		const u32 n = ((*insn >> 5) & 0xFFFFu) + add;
+		if (n > 0xFFFFu)
+			return false;
+		*insn = (*insn & ~(0xFFFFu << 5)) | (n << 5);
 		return true;
 	}
 
@@ -172,10 +184,6 @@ namespace vuaot::bg
 		*insn = (*insn & 0xFC000000u) | (static_cast<u32>(disp) & 0x03FFFFFFu);
 		return true;
 	}
-
-	//------------------------------------------------------------------
-	// Worker
-	//------------------------------------------------------------------
 
 	void Worker::Start()
 	{
@@ -271,17 +279,9 @@ namespace vuaot::bg
 		Threading::SetNameOfCurrentThread("VU1 vu-aot compile");
 		// Below the emulator's threads: a tier-up may wait, the VU must not.
 		Threading::ThreadHandle::GetForCallingThread().SetNicePriority(10);
-#if defined(__linux__)
-		// A thread starts with the processor mask of the thread that creates it. The tier can be switched
-		// on in a running game (the in-game switch), from the CPU thread, which the emulator has pinned to
-		// one core, or to the performance cores, by then; the worker would then share the EE's core, or
-		// the cores the emulation threads need, at a low priority. It takes the mask of the process's first
-		// thread instead, which nothing pins and a taskset or cpuset still limits: the placement of a
-		// worker started at boot, before the emulation threads were pinned.
-		cpu_set_t mask;
-		if (sched_getaffinity(getpid(), sizeof(mask), &mask) == 0)
-			sched_setaffinity(0, sizeof(mask), &mask);
-#endif
+		// A thread inherits its creator's mask; switched on in a running game, that is the EE thread's. This one is a
+		// helper.
+		Placement::PlaceCallingThreadAsHelper();
 		for (;;)
 		{
 			std::function<void()> gate;

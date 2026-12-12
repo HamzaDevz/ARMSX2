@@ -27,7 +27,7 @@ import com.armsx2.runtime.MainActivityRuntime
 import kotlinx.coroutines.flow.first
 
 /** A full manager screen shown as an overlay over the paused game (in-game menu). */
-enum class InGameScreen { Settings, Achievements, Memcard, Patches, Controls, Skins, Textures, SaveState, LoadState, Hotkeys }
+enum class InGameScreen { Settings, Achievements, Memcard, Patches, Controls, ControllerPreview, Skins, Textures, SaveState, LoadState, Hotkeys }
 
 object WindowImpl {
     val toolbarVisible = mutableStateOf(true)
@@ -58,6 +58,8 @@ object WindowImpl {
             com.armsx2.ui.common.ShaderParamsEditor.visible
 
     fun openInGameScreen(screen: InGameScreen) {
+        // PS2 Mode's in-game menu opens its own list for it, and stays up.
+        if (com.armsx2.ui.ps2.Ps2Mode.active.value && com.armsx2.ui.ps2.Ps2InGame.route?.invoke(screen) == true) return
         overlayVisible.value = false
         inGameScreen.value = screen
     }
@@ -104,6 +106,13 @@ object WindowImpl {
                 // which is the other surface this Box hosts.
                 val gameOnScreen = MainActivityRuntime.eState.value == EmuState.RUNNING ||
                     MainActivityRuntime.eState.value == EmuState.PAUSED
+                // Which overlay is the running game's setting (global, or the game's own): read
+                // again when the game, a settings save, or the menus over it change.
+                val runningGame = MainActivityRuntime.currentGame.value
+                val savedSettings = InGameOverlay.settingsState.value
+                androidx.compose.runtime.LaunchedEffect(gameOnScreen, runningGame, savedSettings, overlayVisible.value, inGameScreen.value, showLibrary.value) {
+                    if (gameOnScreen) com.armsx2.OverlayRepo.refresh()
+                }
                 if (gameOnScreen && !showLibrary.value) {
                     com.armsx2.OverlayRepo.activeBitmap()?.let { art ->
                         androidx.compose.foundation.Image(
@@ -147,7 +156,9 @@ object WindowImpl {
             }
 
             if (overlayVisible.value) {
-                com.armsx2.ui.emulation.EmulationMenuScreen()
+                // PS2 Mode has its own in-game menu, in the console's style.
+                if (com.armsx2.ui.ps2.Ps2Mode.active.value) com.armsx2.ui.ps2.Ps2InGameMenu()
+                else com.armsx2.ui.emulation.EmulationMenuScreen()
             }
 
             // Full manager screen over the paused game; dismiss (back or the screen's
@@ -172,6 +183,8 @@ object WindowImpl {
                             onBack = dismiss,
                         )
                         InGameScreen.Controls -> com.armsx2.ui.controls.ControllerManagerScreen(onBack = dismiss)
+                        // Over the game as on its own: the pad is the preview's until B is held, then back to the menu.
+                        InGameScreen.ControllerPreview -> com.armsx2.ui.controls.ControllerPreviewScreen(onBack = dismiss)
                         // Straight to the Skins tab of the real settings hub rather than a
                         // bespoke screen: it already has the scope plumbing, so opening it
                         // WITH the running game is what surfaces the per-game skin toggle.
@@ -213,6 +226,10 @@ object WindowImpl {
                 // an `if` whose other arm is the setup wizard, so anything hosted here does not
                 // exist during setup, and the wizard's own prompt had nothing to render it.
 
+                // Leaving PS2 Mode: the PS2 powering down and ARMSX2's intro, over every screen,
+                // since PS2 Mode itself goes away behind it.
+                com.armsx2.ui.ps2.Ps2ShutdownOverlay()
+
                 // Transient top-left "Welcome Back!" banner (and any future brief note) — hosted
                 // here for the same reason as the keyboard: reachable above every surface.
                 com.armsx2.ui.WelcomeBannerOverlay(this)
@@ -220,6 +237,15 @@ object WindowImpl {
                 // Authors the app-wide confirmation prompt (GlobalConfirm.ask). It is composed
                 // here, but drawn by PadModalHost above — this call renders nothing itself.
                 com.armsx2.ui.common.GlobalConfirm.Host()
+
+                // The driver offer after an app update. Held back while a game runs, so a game
+                // started from a frontend mid-lookup is not covered by it; it shows on return.
+                if (MainActivityRuntime.eState.value == EmuState.STOPPED) {
+                    com.armsx2.ui.common.DriverUpdateOverlay()
+                }
+
+                // The "Report a problem" flow and My reports. Authored here, drawn by PadModalHost.
+                com.armsx2.ui.bugreport.BugReportFlowHost()
             }
         }
     }

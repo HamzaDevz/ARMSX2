@@ -64,10 +64,7 @@ data class DiscordFriend(
      * this device's choice to make, not theirs.
      */
     val coverUrl: String? get() = serial.takeIf { it.isNotBlank() }?.let { s ->
-        arcadeCoverUrl(s) ?: if (CoverArtStyle.use3d.value)
-            "https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/3d/$s.png"
-        else
-            "https://raw.githubusercontent.com/xlenore/ps2-covers/main/covers/default/$s.jpg"
+        arcadeCoverUrl(s) ?: CoverSource.ps2Url(s, CoverArtStyle.use3d.value)
     }
 }
 
@@ -77,10 +74,16 @@ object DiscordPresence {
     private const val PREF_TOKEN = "discord.token"
     private const val PREF_REFRESH = "discord.refresh"
     private const val PREF_NOTIFY = "discord.notifyInGame"
+    private const val PREF_SHOW_GAME = "discord.showGameName"
 
     /** Seconds between RA rich-presence re-checks. Discord rate-limits presence updates, so this
      *  stays well clear of it while still following the game within a few seconds. */
     private const val RA_REPUSH_SECONDS = 15
+
+    /** Polls (about a second each) connecting before the client is started again, and the most
+     *  that grows to while it keeps failing (a slow network still gets its chance). */
+    private const val STUCK_POLLS = 20
+    private const val STUCK_POLLS_MAX = 80
 
     /** Discord truncates a long state line; stay under it rather than being cut mid-word. */
     private const val RA_STATE_MAX = 126
@@ -107,12 +110,21 @@ object DiscordPresence {
     // times, and the poll below waits for the app to come back.
     private val foreground = MutableStateFlow(true)
 
-    /** From the activity's onStart (true) and onStop (false). */
     fun setForeground(fg: Boolean) {
         if (foreground.value == fg) return
         foreground.value = fg
+        // Back in sight: the poll below checks the connection straight away (see [backInSight]).
+        if (fg) backInSight = true
         sendIdle()
     }
+
+    /**
+     * Set when ARMSX2 comes back on screen. Out of sight, Android freezes the app and the helper
+     * and (Android 15 on the Odin 3) cuts their network a few seconds in, so Discord drops the
+     * connection and the status with it. The SDK then reconnects on its own schedule, or sits on a
+     * socket it has not noticed is dead, so the first poll back checks and repairs it at once.
+     */
+    @Volatile private var backInSight = false
 
     private fun sendIdle() =
         send(DiscordIpc.MSG_IDLE, Bundle().apply { putBoolean(DiscordIpc.DATA_IDLE, !foreground.value) })
@@ -211,7 +223,8 @@ object DiscordPresence {
             .getOrDefault("").trim()
 
         val badge = runCatching {
-            val items = com.armsx2.ui.achievements.parseAchievementItems(
+            // The game's own set, as RetroAchievements counts it: bonus sets loaded beside it stay out.
+            val items = com.armsx2.ui.achievements.parseBaseSet(
                 kr.co.iefriends.pcsx2.NativeApp.getAchievementsJSON().orEmpty(),
             )
             if (items.isEmpty()) return@runCatching ""
@@ -243,10 +256,10 @@ object DiscordPresence {
     /** Re-publish the current game; used on (re)connect and whenever the running game changes. */
     /**
      * Where in ARMSX2 the player is, when it is neither a game nor the plain library:
-     * [PLACE_MUSEUM], [PLACE_ONLINE_ICONS]. Published the way a game is (as the title, with no
-     * serial and no cover), so a friend's client of any version shows it where it would show a
-     * game's name, and Discord reads it under ARMSX2. The bridge captions the image with the title
-     * when there is no serial, which a friend's client knows not to take for one. Null: the library.
+     * [PLACE_MUSEUM], [PLACE_ONLINE_ICONS]. Published as a game's title with no serial and no
+     * cover, so any client version shows it where a game's name would be. The bridge captions the
+     * image with the title when there is no serial, which a friend's client knows not to take for
+     * one. Null: the library.
      */
     val place = mutableStateOf<String?>(null)
     const val PLACE_MUSEUM = "In the Icon Museum"
@@ -258,7 +271,6 @@ object DiscordPresence {
      *  give the bridge puts "-" in it. Shown, never parsed: see [place]. */
     private const val PLACE_STATE = "\u2800\u2800"
 
-    /** The player is at [where] until [leave]. */
     fun enter(where: String) {
         place.value = where
     }
@@ -302,6 +314,7 @@ object DiscordPresence {
                 putString(DiscordIpc.DATA_COVER, DiscordFriend("", hostGame, party.hostSerial, "").coverUrl.orEmpty())
                 putString(DiscordIpc.DATA_RA, "")
                 putString(DiscordIpc.DATA_PARTY, party.id)
+                putBoolean(DiscordIpc.DATA_SHOW_GAME, showGameName)
             })
             return
         }
@@ -312,6 +325,8 @@ object DiscordPresence {
             putString(DiscordIpc.DATA_COVER, game?.coverUrl.orEmpty())
             putString(DiscordIpc.DATA_RA, if (where != null) PLACE_STATE else lastRaPresence)
             putString(DiscordIpc.DATA_PARTY, party?.id.orEmpty())
+            // A place is published as a title too, but it isn't a game: it keeps "Playing ARMSX2".
+            putBoolean(DiscordIpc.DATA_SHOW_GAME, showGameName && game != null)
         })
     }
 
@@ -369,6 +384,20 @@ object DiscordPresence {
     /** Mirror of [notifyInGame] for Compose, which cannot observe SharedPreferences. */
     val notifyState = mutableStateOf(true)
 
+    /** Name the game in the Discord status ("Playing God of War II") instead of ARMSX2. Default on.
+     *  Idea, the desktop version and this switch by bshar1865 (https://github.com/bshar1865). */
+    var showGameName: Boolean
+        get() = runCatching { MainActivityRuntime.prefs.getBoolean(PREF_SHOW_GAME, true) }.getOrDefault(true)
+        set(value) {
+            runCatching { MainActivityRuntime.prefs.edit().putBoolean(PREF_SHOW_GAME, value).apply() }
+            showGameState.value = value
+            // Republish at once, so the status changes while the switch is still under the finger.
+            pushPresence()
+        }
+
+    /** Mirror of [showGameName] for Compose. */
+    val showGameState = mutableStateOf(true)
+
     // Who we had last poll, so a friend appearing can be told apart from a friend still being here.
     private var knownFriends: Set<String> = emptySet()
 
@@ -406,6 +435,7 @@ object DiscordPresence {
         if (!available() || !enabled || started) return
         started = true
         notifyState.value = notifyInGame
+        showGameState.value = showGameName
         bindHelper()
         // Send it here TOO, not only from onServiceConnected.
         //
@@ -469,6 +499,10 @@ object DiscordPresence {
         pollJob = scope.launch {
             var sinceRetry = 0
             var retryAfter = 5
+            // Polls spent connecting (or with a signed-in client that never started) without
+            // getting through, and how many to allow before building a fresh client.
+            var stuckFor = 0
+            var stuckLimit = STUCK_POLLS
             // RA rich presence changes AS YOU PLAY, unlike the game title -- so it cannot ride the
             // currentGame snapshotFlow alone. Re-checked here, but pushed only when the line really
             // changed and at most every RA_REPUSH_SECONDS: Discord rate-limits presence updates,
@@ -512,6 +546,37 @@ object DiscordPresence {
                 // Reconnect after a drop. The SDK does not retry, and its connection does not
                 // survive the app being backgrounded for long — swapping apps, or a device
                 // sleeping. MSG_START is idempotent in the helper, so it doubles as the retry.
+                val back = backInSight
+                backInSight = false
+                if (back && enabled && savedToken.isNotBlank()) {
+                    Log.i(TAG, "back in sight: status $s")
+                    when (s) {
+                        // Discord may have dropped the status while ARMSX2 was away, and a dead
+                        // socket the SDK still trusts shows itself on this write (it then
+                        // reconnects, and the helper re-sends the status once Discord is ready).
+                        CONNECTED -> pushPresence()
+                        // Reconnect now rather than after the usual wait.
+                        DISCONNECTED -> { retryAfter = 5; sinceRetry = retryAfter - 1 }
+                    }
+                }
+
+                // Connecting that never gets there (the SDK waiting out its own retry timer after
+                // the network came back), or a helper that never started its client: start over
+                // with a fresh client. The helper keeps the status to show and sends it once ready.
+                // A sign-in in progress reads Authorizing, so it is never cut short here.
+                val stuck = enabled && savedToken.isNotBlank() &&
+                    (s == CONNECTING || s == DISABLED && helperAvailable)
+                if (stuck && ++stuckFor >= stuckLimit) {
+                    stuckFor = 0
+                    stuckLimit = (stuckLimit * 2).coerceAtMost(STUCK_POLLS_MAX)
+                    Log.i(TAG, "stuck at status $s: starting the Discord client again")
+                    if (s == CONNECTING) send(DiscordIpc.MSG_STOP)
+                    send(DiscordIpc.MSG_START, savedSignIn())
+                } else if (!stuck) {
+                    stuckFor = 0
+                    if (s == CONNECTED) stuckLimit = STUCK_POLLS
+                }
+
                 if (s == DISCONNECTED && enabled && savedToken.isNotBlank()) {
                     if (++sinceRetry >= retryAfter) {
                         sinceRetry = 0

@@ -8,12 +8,13 @@
 #include "EECycleRateSampler.h"
 #include "GameDatabase.h"
 #include "GS/GS.h"
-#include "GS/Renderers/Common/GSBackThreadPolicy.h"
 #include "GSDumpReplayer.h"
 #include "Host.h"
 #include "INISettingsInterface.h"
 #include "IopThread/IopThreadVm.h"
 #include "PerformanceMetrics.h"
+#include "Placement/PlacementRuntime.h"
+#include "Placement/PlacementStore.h"
 #include "VMManager.h"
 #include "Arcade/ArcadeInput.h"
 
@@ -40,6 +41,7 @@ static_assert(static_cast<int>(GSHardwareDownloadMode::Asynchronous) == AutoTune
 static_assert(static_cast<int>(AccBlendLevel::Minimum) == 0 && static_cast<int>(AccBlendLevel::Basic) == 1 && static_cast<int>(AccBlendLevel::Maximum) == 5);
 
 void (*AutoTune::g_on_committed)(const char* section, const char* key, std::string_view value) = nullptr;
+const AutoTune::DisplayScaler* AutoTune::g_display_scaler = nullptr;
 
 namespace
 {
@@ -63,7 +65,7 @@ AutoTune::ApplyScope::~ApplyScope()
 
 namespace
 {
-	// ", target cost 127.00 -> 4.75 ms per frame (-96%)" when the cost the lever targets was measured on both sides.
+	// ", target cost <before> -> <after> ms per frame (<change>%)"; empty unless the lever's target cost was measured on both sides.
 	std::string CostText(const AutoTuneAction& a)
 	{
 		if (a.cost_before <= 0.0 || a.cost_after <= 0.0)
@@ -71,10 +73,6 @@ namespace
 		return fmt::format(", target cost {:.2f} -> {:.2f} ms per frame ({:+.0f}%)", a.cost_before, a.cost_after, -a.cost_gain * 100.0);
 	}
 } // namespace
-
-// ================================================================================================
-// AutoTuneApplier
-// ================================================================================================
 
 AutoTuneApplier::AutoTuneApplier(AutoTuneEnv& env)
 	: m_env(env)
@@ -94,24 +92,50 @@ void AutoTuneApplier::Begin(std::vector<AutoTuneRejection> persisted_rejections)
 
 void AutoTuneApplier::End()
 {
-	auto lock = m_env.LockSettings();
-	m_trial_layer.Clear();
-	m_trial_active = false;
-	m_trial_previous.reset();
+	{
+		auto lock = m_env.LockSettings();
+		m_trial_layer.Clear();
+		m_trial_active = false;
+		m_trial_previous.reset();
+	}
+
+	// A display scale kept for the session only must not outlive the game it was measured on.
+	if (m_display_scale_held || m_display_scale_session)
+	{
+		m_display_scale_held = false;
+		m_display_scale_session.reset();
+		m_env.SetDisplayScale(-1);
+	}
+}
+
+void AutoTuneApplier::ReleaseDisplayScale()
+{
+	if (!m_display_scale_held)
+		return;
+	m_display_scale_held = false;
+	m_env.SetDisplayScale(m_display_scale_session.value_or(-1));
 }
 
 void AutoTuneApplier::CancelTrial(bool apply)
 {
 	if (!m_trial_active)
 		return;
+	const bool host_lever = m_trial_lever == AutoTuneLever::DisplayScale;
 	RestoreTrialKey();
 	m_trial_active = false;
-	if (apply)
+	if (apply && !host_lever)
 		m_env.ApplySettings();
 }
 
 void AutoTuneApplier::RestoreTrialKey()
 {
+	// The display scale was never in the trial layer; it is in the host.
+	if (m_trial_lever == AutoTuneLever::DisplayScale)
+	{
+		ReleaseDisplayScale();
+		return;
+	}
+
 	const AutoTune::LeverKey k = AutoTune::KeyForLever(m_trial_lever);
 	auto lock = m_env.LockSettings();
 	if (m_trial_previous)
@@ -170,8 +194,17 @@ void AutoTuneApplier::StartTrial(const AutoTuneAction& action)
 	if (m_trial_active)
 		RestoreTrialKey();
 
-	const AutoTune::LeverKey k = AutoTune::KeyForLever(action.lever);
+	const bool host_lever = action.lever == AutoTuneLever::DisplayScale;
+	if (host_lever)
 	{
+		// Straight to the host: no key in the trial layer, and nothing for ApplySettings to rebuild.
+		m_trial_previous.reset();
+		m_display_scale_held = true;
+		m_env.SetDisplayScale(static_cast<int>(std::lround(action.value)));
+	}
+	else
+	{
+		const AutoTune::LeverKey k = AutoTune::KeyForLever(action.lever);
 		auto lock = m_env.LockSettings();
 		std::string previous;
 		m_trial_previous = m_trial_layer.GetStringValue(k.section, k.key, &previous) ? std::optional<std::string>(previous) : std::nullopt;
@@ -187,7 +220,8 @@ void AutoTuneApplier::StartTrial(const AutoTuneAction& action)
 	m_env.ShowMessage(fmt::format(TRANSLATE_FS("AutoTune", "Auto-tune: trying {}..."), label));
 
 	// The settle period starts after this returns: the controller waits out the windows that follow.
-	m_env.ApplySettings();
+	if (!host_lever)
+		m_env.ApplySettings();
 }
 
 void AutoTuneApplier::Keep(const AutoTuneAction& action)
@@ -196,9 +230,8 @@ void AutoTuneApplier::Keep(const AutoTuneAction& action)
 	m_env.Log(fmt::format("keeping {}: speed {:.1f}% -> {:.1f}% ({:+.1f}%){}", label, action.speed_before, action.speed_after, action.gain * 100.0,
 		CostText(action)));
 
-	// A keep the full-speed rule earned on a game that was at full speed with late frames can have a speed change
-	// a little under zero. What the player is told and what the game's file records is 0 at the least: a keep is
-	// never shown as a loss. The log line above has the measured figure.
+	// A keep earned by the full-speed rule can have a gain slightly under zero. The on-screen message and the
+	// game's file get 0 at the least; the log line above has the measured figure.
 	const double gain = std::max(action.gain, 0.0);
 
 	AutoTune::Change change;
@@ -217,6 +250,11 @@ void AutoTuneApplier::Keep(const AutoTuneAction& action)
 			auto lock = m_env.LockSettings();
 			m_trial_layer.DeleteValue(k.section, k.key);
 		}
+		// The host that owns the display scale is told below and ends its own override once it has saved the value
+		// (see DisplayScaler::set); handing the surface back here would step it to the old size meanwhile. It stays
+		// marked as held, so End() asks once more: a host that could not save the value has not let go of it.
+		if (action.lever == AutoTuneLever::DisplayScale)
+			m_display_scale_session.reset();
 		m_env.NotifyCommitted(change.section.c_str(), change.key.c_str(), change.value);
 		m_env.ReloadGameSettings();
 		m_env.Log(fmt::format("saved {}/{} = {} in the game's settings", change.section, change.key, change.value));
@@ -227,6 +265,8 @@ void AutoTuneApplier::Keep(const AutoTuneAction& action)
 		// and holds for this session only.
 		m_trial_active = false;
 		m_trial_previous.reset();
+		if (action.lever == AutoTuneLever::DisplayScale)
+			m_display_scale_session = static_cast<int>(std::lround(action.value)); // still in the host; End() hands it back
 		m_env.Log(fmt::format("could not save {} in the game's settings; kept for this session only", label));
 	}
 
@@ -282,12 +322,10 @@ void AutoTuneApplier::Revert(const AutoTuneAction& action)
 		m_env.Log(fmt::format("trial of {} cancelled", label));
 	}
 
-	m_env.ApplySettings();
+	// The display scale is not part of the settings layers, so there is nothing to rebuild for it.
+	if (action.lever != AutoTuneLever::DisplayScale)
+		m_env.ApplySettings();
 }
-
-// ================================================================================================
-// Decisions that depend on the host and the game database
-// ================================================================================================
 
 AutoTune::GameDbForced AutoTune::ForcedByGameDb(const GameDatabaseSchema::GameEntry* entry)
 {
@@ -297,9 +335,7 @@ AutoTune::GameDbForced AutoTune::ForcedByGameDb(const GameDatabaseSchema::GameEn
 
 	for (const auto& [hack, value] : entry->speedHacks)
 	{
-		if (hack == SpeedHack::IOPThread)
-			forced.iop_thread = true;
-		else if (hack == SpeedHack::EECycleRate)
+		if (hack == SpeedHack::EECycleRate)
 			forced.ee_governor = true;
 	}
 
@@ -312,45 +348,6 @@ AutoTune::GameDbForced AutoTune::ForcedByGameDb(const GameDatabaseSchema::GameEn
 	}
 
 	return forced;
-}
-
-GSBackThreadInputs AutoTune::BackThreadInputs(bool hardware_renderer, RenderAPI live_api, GSHardwareDownloadMode download_mode)
-{
-	GSBackThreadInputs in;
-	in.requested = true;
-	in.hardware_renderer = hardware_renderer;
-	in.vulkan = live_api == RenderAPI::Vulkan;
-	in.download_mode = download_mode;
-	return in;
-}
-
-bool AutoTune::GsBackThreadOffered(const GSBackThreadInputs& inputs, bool would_share_busy_core)
-{
-	return GSDecideBackThread(inputs).on && !would_share_busy_core;
-}
-
-bool AutoTune::IopThreadPlaceable(bool vu_thread, bool lockstep, IopThread::HostCpuInfo host, const IopThread::VmConditions& vm,
-	bool gs_back_thread_running)
-{
-	// Lockstep is a testing mode that runs the two threads in turns; it is not something to switch on for speed.
-	if (lockstep)
-		return false;
-
-	// The GS back thread is a busy thread that needs a core of its own, and ResolveMode does not know about it.
-	// Taking one performance core and one core away from the host has the same effect as counting it.
-	if (gs_back_thread_running)
-	{
-		if (host.performance_cores > 0)
-			host.performance_cores--;
-		if (host.total_cores > 0)
-			host.total_cores--;
-	}
-
-	Pcsx2Config hypothetical;
-	hypothetical.Speedhacks.iopThread = true;
-	hypothetical.Speedhacks.iopThreadLockstep = false;
-	hypothetical.Speedhacks.vuThread = vu_thread;
-	return IopThread::ResolveMode(hypothetical, host, vm) == IopThreadMode::Threaded;
 }
 
 bool AutoTune::GovernorAvailableFrom(const EECycleRate::GovernorStatus& status, bool dynamic_setting)
@@ -387,10 +384,6 @@ bool AutoTune::TrialWasMeasured(AutoTuneLever lever, uint32_t governor_transitio
 		return true;
 	return governor_transitions_now != governor_transitions_at_start;
 }
-
-// ================================================================================================
-// The VM-bound half
-// ================================================================================================
 
 namespace
 {
@@ -441,15 +434,7 @@ namespace
 
 		bool EditGameFile(const std::function<void(SettingsInterface&)>& edit) override
 		{
-			const std::string path = RunningGameFilePath();
-			if (path.empty())
-				return false;
-
-			std::lock_guard lock(s_file_mutex);
-			INISettingsInterface ini(path);
-			ini.Load(); // a game with no file yet starts from an empty one
-			edit(ini);
-			return ini.Save();
+			return AutoTune::EditRunningGameFile(edit);
 		}
 
 		void ReloadGameSettings() override
@@ -471,6 +456,12 @@ namespace
 		{
 			if (AutoTune::g_on_committed)
 				AutoTune::g_on_committed(section, key, value);
+		}
+
+		void SetDisplayScale(int value) override
+		{
+			if (AutoTune::g_display_scaler)
+				AutoTune::g_display_scaler->set(value);
 		}
 	};
 
@@ -514,6 +505,7 @@ namespace
 		bool m_layer_installed = false;
 		bool m_pending_scene = false;
 		bool m_pending_settings = false;
+		bool m_pending_structure = false;
 		bool m_pending_resume = false;
 		// EECycleRate::GetTransitionCount() when the governor's trial began, to tell a trial in which it never acted.
 		uint32_t m_governor_transitions_at_trial = 0;
@@ -540,7 +532,7 @@ namespace
 
 	void Runtime::Begin()
 	{
-		m_pending_scene = m_pending_settings = m_pending_resume = false;
+		m_pending_scene = m_pending_settings = m_pending_structure = m_pending_resume = false;
 
 		std::vector<AutoTuneRejection> persisted;
 		if (const std::string path = RunningGameFilePath(); !path.empty() && FileSystem::FileExists(path.c_str()))
@@ -563,7 +555,7 @@ namespace
 		m_controller.Reset();
 		// The waits and the dropped frames come from the governor's sampler, which only keeps them when asked.
 		// Asked before the baseline is read, so the first window is measured from a reading that was kept.
-		EECycleRateSampler::RequestTally(true);
+		EECycleRateSampler::RequestTally(EECycleRateSampler::TallyClient::AutoTune, true);
 		m_sampler.ResetLive();
 		m_session_timer.Reset();
 		OpenTrace();
@@ -580,7 +572,7 @@ namespace
 		m_applier.CancelTrial(apply);
 		m_controller.Reset();
 		m_trace.reset();
-		EECycleRateSampler::RequestTally(false);
+		EECycleRateSampler::RequestTally(EECycleRateSampler::TallyClient::AutoTune, false);
 		m_active = false;
 	}
 
@@ -596,9 +588,9 @@ namespace
 		}
 		m_controller.Reset();
 		m_trace.reset();
-		EECycleRateSampler::RequestTally(false);
+		EECycleRateSampler::RequestTally(EECycleRateSampler::TallyClient::AutoTune, false);
 		m_active = false;
-		m_pending_scene = m_pending_settings = m_pending_resume = false;
+		m_pending_scene = m_pending_settings = m_pending_structure = m_pending_resume = false;
 	}
 
 	void Runtime::Handle(const std::optional<AutoTuneAction>& action)
@@ -615,33 +607,26 @@ namespace
 		s.hw_renderer = GSIsHardwareRenderer() && renderer != GSRendererType::Null;
 		s.resolution = EmuConfig.GS.UpscaleMultiplier;
 
-		s.gs_back_thread_on = EmuConfig.GS.BackThread;
-		// Ask the device, not the configuration: after a renderer reopen the configured renderer reads Auto.
-		const GSBackThreadInputs back = AutoTune::BackThreadInputs(s.hw_renderer, GSGetCurrentRenderAPI(), EmuConfig.GS.HWDownloadMode);
-		// The placement is read off the topology, so it is only asked for when it matters: the thread is off and
-		// the setting would be granted.
-		s.gs_back_thread_allowed = GSDecideBackThread(back).on &&
-		                           (s.gs_back_thread_on || AutoTune::GsBackThreadOffered(back, VMManager::Internal::GSBackThreadWouldShareBusyCore()));
-
 		s.download_mode = static_cast<int>(EmuConfig.GS.HWDownloadMode);
 		s.download_mode_forced = m_forced.download_mode;
 		s.blending_level = static_cast<int>(EmuConfig.GS.AccurateBlendingUnit);
 		s.blending_floor = m_forced.min_blending;
-
-		s.iop_thread_on = EmuConfig.Speedhacks.iopThread;
-		s.iop_thread_forced = m_forced.iop_thread;
-		if (!s.iop_thread_on && !s.iop_thread_forced)
-		{
-			s.iop_thread_placeable = AutoTune::IopThreadPlaceable(EmuConfig.Speedhacks.vuThread, EmuConfig.Speedhacks.iopThreadLockstep,
-				IopThread::CurrentHostInfo(), IopThread::CurrentVmConditions(), PerformanceMetrics::HasGSBackThread());
-		}
 
 		s.ee_governor_on = AutoTune::EeGovernorEnabled();
 		s.ee_governor_eligible = AutoTune::EeGovernorAvailable();
 		s.ee_governor_forced = m_forced.ee_governor;
 		s.hardcore = Achievements::IsHardcoreModeActive();
 
+		if (const AutoTune::DisplayScaler* host = AutoTune::g_display_scaler)
+		{
+			s.display_scale_available = true;
+			s.display_scale = host->get();
+			s.display_base_short_side = host->base_short_side();
+		}
+
 		s.rejected = m_applier.Rejections();
+		s.placement_first = Placement::HasTurn();
+		s.placement_done = Placement::DoneTrying();
 		return s;
 	}
 
@@ -649,16 +634,14 @@ namespace
 	{
 		switch (lever)
 		{
-			case AutoTuneLever::IopThread:
-				return EmuConfig.Speedhacks.iopThread == (value != 0.0);
 			case AutoTuneLever::Resolution:
 				return std::fabs(EmuConfig.GS.UpscaleMultiplier - static_cast<float>(value)) < 1e-3f;
-			case AutoTuneLever::GsBackThread:
-				return EmuConfig.GS.BackThread == (value != 0.0);
 			case AutoTuneLever::DownloadMode:
 				return static_cast<int>(EmuConfig.GS.HWDownloadMode) == static_cast<int>(std::lround(value));
 			case AutoTuneLever::Blending:
 				return static_cast<int>(EmuConfig.GS.AccurateBlendingUnit) == static_cast<int>(std::lround(value));
+			case AutoTuneLever::DisplayScale:
+				return AutoTune::g_display_scaler && AutoTune::g_display_scaler->get() == static_cast<int>(std::lround(value));
 			case AutoTuneLever::EeGovernor:
 			{
 				// Asked for and not suspended. A pinned rate or a suspension (hardcore mode, a cycle skip) would
@@ -689,7 +672,8 @@ namespace
 		if (std::ftell(f) == 0)
 		{
 			std::fputs("t,seq,usable,seconds,speed,late,ee,mtgs,gsb,mtvu,iop,gpu,gpu_timer,wait_gs,wait_vu1,phase,streak,"
-					   "bottleneck,action,lever,value,gain,res,back_thread,download,blending,iop_thread,governor,wait_iop,ee_rate,ee_ms,gs_ms,gsb_ms,gpu_ms\n",
+					   "bottleneck,action,lever,value,gain,res,back_thread,download,blending,iop_thread,governor,wait_iop,ee_rate,ee_ms,gs_ms,gsb_ms,gpu_ms,"
+					   "display_scale,gpu_waits\n",
 				f);
 		}
 		std::fprintf(f, "# session %s crc %08X\n", VMManager::GetDiscSerial().c_str(), VMManager::GetDiscCRC());
@@ -703,7 +687,7 @@ namespace
 			return;
 
 		const auto opt = [](const std::optional<double>& v) { return v ? fmt::format("{:.3f}", *v) : std::string(); };
-		const std::string line = fmt::format("{:.2f},{},{},{:.3f},{:.1f},{:.3f},{:.1f},{:.1f},{:.1f},{:.1f},{:.1f},{:.1f},{},{},{},{},{},{},{},{},{},{:.3f},{:g},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.2f},{:.2f}\n",
+		const std::string line = fmt::format("{:.2f},{},{},{:.3f},{:.1f},{:.3f},{:.1f},{:.1f},{:.1f},{:.1f},{:.1f},{:.1f},{},{},{},{},{},{},{},{},{},{:.3f},{:g},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.2f},{:.2f},{},{:.2f}\n",
 			m_session_timer.GetTimeSeconds(), m_sampler.LastSequence(), w.usable ? 1 : 0, w.seconds, w.speed_pct, w.late_frame_ratio, w.ee_pct,
 			w.mtgs_pct, w.gs_back_pct, w.mtvu_pct, w.iop_pct, w.gpu_pct, w.has_gpu_timer ? 1 : 0, opt(w.ee_wait_gs_ratio),
 			opt(w.ee_wait_vu1_ratio), AutoTuneController::PhaseName(m_controller.GetPhase()), m_controller.BadStreak(),
@@ -714,9 +698,9 @@ namespace
 			a.kind == AutoTuneAction::Kind::StartTrial || a.kind == AutoTuneAction::Kind::Keep || a.kind == AutoTuneAction::Kind::Revert ?
 				fmt::format("{:g}", a.value) :
 				std::string(),
-			a.gain, s.resolution, s.gs_back_thread_on ? 1 : 0, s.download_mode, s.blending_level, s.iop_thread_on ? 1 : 0,
+			a.gain, s.resolution, EmuConfig.GS.BackThread ? 1 : 0, s.download_mode, s.blending_level, EmuConfig.Speedhacks.iopThread ? 1 : 0,
 			s.ee_governor_on ? 1 : 0, opt(w.ee_wait_iop_ratio), static_cast<int>(EECycleRate::GetEffective()), w.ee_ms, w.mtgs_ms,
-			w.gs_back_ms, w.gpu_ms);
+			w.gs_back_ms, w.gpu_ms, s.display_scale, w.gpu_waits_per_frame);
 		std::fputs(line.c_str(), f);
 		std::fflush(f);
 	}
@@ -728,6 +712,10 @@ namespace
 			Handle(m_controller.OnDisturbance(AutoTuneDisturbance::SceneChange));
 			m_sampler.ResetLive();
 		}
+		else if (m_pending_structure)
+		{
+			Handle(m_controller.OnDisturbance(AutoTuneDisturbance::StructureChange));
+		}
 		else if (m_pending_settings)
 		{
 			Handle(m_controller.OnDisturbance(AutoTuneDisturbance::SettingsChange));
@@ -736,14 +724,13 @@ namespace
 		{
 			m_controller.OnDisturbance(AutoTuneDisturbance::Resumed);
 		}
-		m_pending_scene = m_pending_settings = m_pending_resume = false;
+		m_pending_scene = m_pending_settings = m_pending_structure = m_pending_resume = false;
 
 		const AutoTuneLeverState state = Gather();
 		AutoTuneAction action = m_controller.OnWindow(w, state);
 
-		// A governor that never lowered the rate during its trial was not tried. The controller has noted it for
-		// this session, so it is not offered again straight away, but it is not written to the game's file as
-		// "did not help": the next session may find the game overloaded when this one did not.
+		// A governor that never lowered the rate was not tried: the controller skips it for this session, but it
+		// is not recorded as "did not help" (see TrialWasMeasured).
 		if (action.kind == AutoTuneAction::Kind::Revert && action.measured &&
 			!AutoTune::TrialWasMeasured(action.lever, m_governor_transitions_at_trial, EECycleRate::GetTransitionCount()))
 		{
@@ -769,10 +756,6 @@ namespace
 		}
 	}
 } // namespace
-
-// ================================================================================================
-// VMManager's entry points
-// ================================================================================================
 
 void AutoTune::OnVMStarted()
 {
@@ -817,7 +800,6 @@ void AutoTune::OnVSync()
 
 	if (!EmuConfig.AutoTune || !VMManager::HasValidVM() || VMManager::GetState() != VMState::Running)
 	{
-		// Switched off, or the VM is not running: take back a trial that is in flight.
 		if (rt.m_active && !EmuConfig.AutoTune && VMManager::HasValidVM())
 			rt.Deactivate(true);
 		return;
@@ -834,6 +816,10 @@ void AutoTune::OnVSync()
 	if (!rt.m_sampler.PollLive(&window))
 		return;
 
+	// The placement controller is measuring a plan of its own: this window is its, not a baseline of ours.
+	if (Placement::ControllerBusy())
+		window.usable = false;
+
 	// The steady-state checks that cost more than a flag read run once per window, not once per frame.
 	if (GSDumpReplayer::IsReplayingDump() || IopThread::CurrentVmConditions().ps1_mode)
 	{
@@ -844,9 +830,55 @@ void AutoTune::OnVSync()
 	rt.OnWindow(window);
 }
 
-// ================================================================================================
-// The per-game record
-// ================================================================================================
+void AutoTune::OnPlacementChanged(bool structural)
+{
+	Runtime& rt = Rt();
+	rt.m_pending_settings = true;
+	rt.m_pending_structure |= structural;
+}
+
+bool AutoTune::IsMeasuring()
+{
+	const Runtime& rt = Rt();
+	return rt.m_active && rt.m_controller.Measuring();
+}
+
+bool AutoTune::LeavesTheRateToTheGovernor()
+{
+	const Runtime& rt = Rt();
+	if (!EmuConfig.AutoTune)
+		return true;
+	return rt.m_active && rt.m_controller.LeavesTheRateToTheGovernor();
+}
+
+bool AutoTune::IsActive()
+{
+	return EmuConfig.AutoTune && Rt().m_active;
+}
+
+uint32_t AutoTune::Diagnoses()
+{
+	return Rt().m_controller.Diagnoses();
+}
+
+bool AutoTune::TrialInFlight()
+{
+	const Runtime& rt = Rt();
+	return rt.m_active && rt.m_controller.TrialActive();
+}
+
+bool AutoTune::EditRunningGameFile(const std::function<void(SettingsInterface&)>& edit)
+{
+	const std::string path = RunningGameFilePath();
+	if (path.empty())
+		return false;
+
+	std::lock_guard lock(s_file_mutex);
+	INISettingsInterface ini(path);
+	ini.Load(); // a game with no file yet starts from an empty one
+	edit(ini);
+	return ini.Save();
+}
 
 AutoTune::ResetResult AutoTune::ResetForGame(const std::string& serial, u32 crc)
 {
@@ -855,17 +887,16 @@ AutoTune::ResetResult AutoTune::ResetForGame(const std::string& serial, u32 crc)
 
 	{
 		std::lock_guard lock(s_file_mutex);
-		if (!FileSystem::FileExists(path.c_str()))
-			return result;
-
 		INISettingsInterface ini(path);
-		if (!ini.Load())
-			return result;
-
-		result = Reset(ini);
-		if (result.had_record)
-			ini.Save();
+		if (FileSystem::FileExists(path.c_str()) && ini.Load())
+		{
+			result = Reset(ini);
+			if (result.had_record)
+				ini.Save();
+		}
 	}
+	if (Placement::DeleteRecordFile(Placement::RecordFilePath(serial, crc)))
+		result.had_record = true;
 
 	if (result.had_record && VMManager::HasValidVM() && VMManager::GetDiscSerial() == serial && VMManager::GetDiscCRC() == crc)
 	{
@@ -874,6 +905,7 @@ AutoTune::ResetResult AutoTune::ResetForGame(const std::string& serial, u32 crc)
 			Runtime& rt = Rt();
 			rt.m_applier.CancelTrial(false);
 			rt.m_active = false; // starts over at the next vsync, reading the rejected steps from the cleaned file
+			Placement::ForgetStoredRecord();
 			AutoTune::ApplyScope applying;
 			VMManager::ReloadGameSettings();
 		});
@@ -884,13 +916,17 @@ AutoTune::ResetResult AutoTune::ResetForGame(const std::string& serial, u32 crc)
 
 std::vector<std::string> AutoTune::DescribeForGame(const std::string& serial, u32 crc)
 {
-	const std::string path = FilePathFor(serial, crc);
-	std::lock_guard lock(s_file_mutex);
-	if (!FileSystem::FileExists(path.c_str()))
-		return {};
-
-	INISettingsInterface ini(path);
-	if (!ini.Load())
-		return {};
-	return Describe(ini);
+	std::vector<std::string> lines;
+	{
+		const std::string path = FilePathFor(serial, crc);
+		std::lock_guard lock(s_file_mutex);
+		INISettingsInterface ini(path);
+		if (FileSystem::FileExists(path.c_str()) && ini.Load())
+			lines = Describe(ini);
+	}
+	Placement::ReadRecordFile(Placement::RecordFilePath(serial, crc), [&lines](const SettingsInterface& si) {
+		for (std::string& line : Placement::DescribeStoredPlans(si))
+			lines.push_back(std::move(line));
+	});
+	return lines;
 }

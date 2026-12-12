@@ -8,6 +8,7 @@ import com.armsx2.input.ControllerMappings
 import com.armsx2.runtime.MainActivityRuntime
 import com.armsx2.ui.InGameOverlay
 import com.armsx2.ui.achievements.AchievementItem
+import com.armsx2.ui.achievements.baseSet
 import com.armsx2.ui.achievements.parseAchievementItems
 import kr.co.iefriends.pcsx2.NativeApp
 
@@ -27,7 +28,6 @@ data class EmulationMenuUiState(
     val tab: EmulationMenuTab = EmulationMenuTab.Session,
     val saveSlot: Int = 0,
     val settings: Settings = Settings(),
-    val touchControlsVisible: Boolean = true,
     val rumbleEnabled: Boolean = true,
     val multitapEnabled: Boolean = false,
     val hardcore: Boolean = false,
@@ -40,6 +40,9 @@ data class EmulationMenuUiState(
     val raSoftcoreScore: Long = 0,
     val raAvatarUrl: String = "",
     val achievements: List<AchievementItem> = emptyList(),
+    // The game's set and any bonus sets loaded beside it (RetroAchievements' subsets), the game's
+    // own first: more than one, and the list shows one set at a time under its own tab.
+    val achievementSubsets: List<com.armsx2.ui.achievements.Subset> = emptyList(),
     // RetroAchievements rich-presence line ("what you're doing right now"); shown in the
     // pause-menu header when a set is loaded. Empty when RA is off / no set.
     val richPresence: String = "",
@@ -68,8 +71,11 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
             .getOrDefault("")
             .takeIf { it.matches(com.armsx2.DiscIdentity.CRC_PATTERN) && it != "00000000" }
             .orEmpty()
-        val summary = if (items.isNotEmpty()) {
-            "${items.count { it.unlocked }} / ${items.size}"
+        val subsets = runCatching { com.armsx2.ui.achievements.parseSubsets(raJson) }.getOrDefault(emptyList())
+        // The game's own set, as RetroAchievements counts it: bonus sets loaded beside it stay out.
+        val base = items.baseSet(subsets)
+        val summary = if (base.isNotEmpty()) {
+            "${base.count { it.unlocked }} / ${base.size}"
         } else {
             richPresence.ifBlank { I18n.get("ra.status.noAchievements.title") }
         }
@@ -77,7 +83,6 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
             tab = initialTab ?: state.value.tab,
             saveSlot = MainActivityRuntime.currentSaveSlot.value,
             settings = settings,
-            touchControlsVisible = com.armsx2.ui.touch.TouchControls.visible.value,
             rumbleEnabled = ControllerMappings.rumbleEnabled(),
             multitapEnabled = ControllerMappings.multitapEnabled(),
             hardcore = runCatching { NativeApp.isHardcoreMode() }.getOrDefault(false),
@@ -87,6 +92,7 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
             raSoftcoreScore = (raRoot?.optLong("softcoreScore") ?: 0L).coerceAtLeast(0),
             raAvatarUrl = raRoot?.optString("avatarUrl").orEmpty(),
             achievements = items,
+            achievementSubsets = subsets,
             richPresence = richPresence,
             gameCRC = gameCRC,
         )
@@ -96,6 +102,7 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
         // Nav tick when flipping to a different in-game menu tab (bumpers via cycleTab, or a tap).
         if (tab != state.value.tab) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
         state.value = state.value.copy(tab = tab)
+        com.armsx2.ui.MenuPlace.note(tab, inContent = false, controlId = null)
     }
 
     fun cycleTab(delta: Int) {
@@ -126,6 +133,8 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
     fun openPatches() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Patches)
 
     fun openControlsManager() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Controls)
+
+    fun openControllerPreview() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.ControllerPreview)
 
     fun openTextures() = com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.Textures)
 
@@ -264,12 +273,6 @@ class EmulationMenuViewModel(application: Application) : AndroidViewModel(applic
         InGameOverlay.editTouchLayout()
     }
 
-    fun toggleTouchControls() {
-        val enabled = !state.value.touchControlsVisible
-        com.armsx2.ui.touch.TouchControls.visible.value = enabled
-        state.value = state.value.copy(touchControlsVisible = enabled)
-    }
-
     // Hardcore toggle is confirmed (both directions): enabling restarts the game and
     // disables save states/cheats; disabling drops to casual so unlocks stop counting.
     fun requestToggleHardcore() {
@@ -349,34 +352,68 @@ object EmulationMenuInputController {
 
     fun bind(viewModel: EmulationMenuViewModel) {
         owner = viewModel
-        viewModel.load(pendingTab)
+        // Where the menu was left (MenuPlace), unless it was opened for a tab.
+        val place = com.armsx2.ui.MenuPlace.takeIf { pendingTab == null }
+        viewModel.load(pendingTab ?: place?.tab)
         pendingTab = null
         inContent.value = false
+        // Left by the pad inside a pane: back in it, on the control it had. The pane composes a frame after
+        // this, so the control is picked as it registers (unless the pad has moved by then).
+        val id = place?.controlId
+        // Only while the pad is in use: after a touch the tab reopens at its own scroll, and selecting
+        // the control would scroll the page back to it.
+        if (place != null && place.inContent && id != null && place.tab == viewModel.state.value.tab &&
+            com.armsx2.ui.common.PadInput.active.value
+        ) {
+            inContent.value = true
+            nav.clearSelection()
+            if (!nav.selectById(id)) nav.focusWhenRegistered(null, id)
+        }
     }
 
     fun unbind(viewModel: EmulationMenuViewModel) {
         if (owner === viewModel) owner = null
     }
 
-    fun open(tab: EmulationMenuTab = EmulationMenuTab.Session) {
-        pendingTab = tab
+    /** Opens the menu on [tab]; with none (the pad's menu button), where it was left (MenuPlace). An open menu
+     *  just switches to [tab]. */
+    fun open(tab: EmulationMenuTab? = null) {
+        val bound = owner
+        // A bound menu takes the tab now; kept for bind() it would be applied again on the next opening.
+        if (bound != null) tab?.let { bound.selectTab(it) } else pendingTab = tab
         if (!com.armsx2.ui.WindowImpl.overlayVisible.value) InGameOverlay.open()
-        owner?.selectTab(tab)
         inContent.value = false
     }
 
     private fun enterContent() {
         inContent.value = true
         nav.clearSelection()
-        nav.selectFirstInLayer(sfx = true) // highlight the first content control
+        // The first control already in view, so the pane stays where it was left (and where it
+        // reopens): its first row would scroll it back to the top.
+        val view = SessionOrder.viewport
+        if (view != null) nav.selectFirstVisibleInLayer(view.top, view.bottom, sfx = true) else nav.selectFirstInLayer(sfx = true)
+        notePlace()
     }
 
     private fun exitContent() {
         inContent.value = false
         nav.clearSelection()
+        notePlace()
+    }
+
+    /** The pad's place in the menu, for MenuPlace: its tab, and in the pane the control it has. */
+    private fun notePlace() {
+        val viewModel = owner ?: return
+        if (overlayDismiss != null) return
+        com.armsx2.ui.MenuPlace.note(viewModel.state.value.tab, inContent.value, nav.currentSelectedId())
     }
 
     fun move(dx: Int, dy: Int): Boolean {
+        // A row picked up in the first tab's arrange view: up and down carry it.
+        if (overlayDismiss == null && SessionOrder.lifted != null) {
+            if (dy != 0) SessionOrder.step(if (dy < 0) -1 else 1)
+            return true
+        }
         // A panel is over the menu: everything is registry nav, there is no tab column to walk.
         if (overlayDismiss != null) {
             when {
@@ -416,6 +453,7 @@ object EmulationMenuInputController {
                 dx < 0 -> if (!nav.adjust(-1)) nav.moveSpatial(-1, 0)
             }
         }
+        notePlace()
         return true
     }
 
@@ -425,6 +463,7 @@ object EmulationMenuInputController {
         // you cannot see is worse than doing nothing.
         if (overlayDismiss != null) return true
         val viewModel = owner ?: return false
+        SessionOrder.finishArranging()
         if (inContent.value) exitContent()
         viewModel.cycleTab(delta)
         return true
@@ -435,12 +474,18 @@ object EmulationMenuInputController {
         owner ?: return false
         if (!inContent.value) { enterContent(); return true }
         nav.confirm()
+        notePlace()
         return true
     }
 
     fun back(): Boolean {
         // Back closes the panel, not the menu behind it.
         overlayDismiss?.let { dismiss -> dismiss(); return true }
+        // In the arrange view, B puts a picked-up row back, and otherwise leaves the view.
+        if (SessionOrder.arranging) {
+            if (SessionOrder.lifted != null) SessionOrder.putBack() else SessionOrder.finishArranging()
+            return true
+        }
         if (inContent.value) { exitContent(); return true }
         owner?.resume() ?: return false
         return true

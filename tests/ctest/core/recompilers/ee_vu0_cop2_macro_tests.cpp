@@ -19,6 +19,7 @@
 // microprogram via SeedVu0Microprogram + verify post-state.
 
 #include "harness/EeRecTestHarness.h"
+#include "harness/MicroVu0Scope.h"
 
 #include "VU.h"
 #include "VUmicro.h"
@@ -32,9 +33,13 @@
 // outside namespace recompiler_tests.
 bool mVUTestProbe_VIPoolUsable(int hostreg, bool cop2mode);
 
-// VE-08: thin rec-only sync helpers, defined in arm64/iCOP2-arm64.cpp.
-void vu0SyncThin();
-void vu0SyncRunAheadThin();
+// The interpreter's sync, defined in VU0.cpp (vu0SyncThin is in VUmicro.h).
+void vu0Sync();
+
+namespace mvu_test_hooks
+{
+	u64 GetVu0ExecuteCount();
+} // namespace mvu_test_hooks
 
 namespace recompiler_tests {
 
@@ -866,6 +871,38 @@ TEST(EeVu0Cop2Macro, VlqiAcrossVu0Vu1AccessBoundaryLoadsVu1Vf)
 	// VI[1] should still post-increment to 0x40B even on the VU1 access path.
 	EXPECT_EQ(h.GetVu0ViJit(1), 0x40Bu);
 	EXPECT_EQ(h.GetVu0ViJit(1), h.GetVu0ViInterp(1));
+}
+
+// The store side of the same path, read back through the window. Macro mode emits mVUaddrFix inline in
+// the EE block, where x29 is the EE's $v0 pin and not VU0's memory pointer, so the window's distance from
+// VU0.Mem is taken from a pointer loaded for the purpose. $v0 is live across the two ops to show it is
+// left alone.
+TEST(EeVu0Cop2Macro, VsqiAcrossVu0Vu1AccessBoundaryStoresVu1Vf)
+{
+	EeRecTestHarness h;
+	h.EnableVu0Capture();
+	h.EnableCop1();
+	h.SeedVu0Vi(1, 0x40Cu); // store address: VU1.VF[12]
+	h.SeedVu0Vi(3, 0x40Cu); // load address: the same quadword
+	h.SeedVu0VfBits(2, 0x0BADF00Du, 0x600DCAFEu, 0x13572468u, 0x0F1E2D3Cu);
+	h.SeedVu0VfBits(5, 0x55555555u, 0x55555555u, 0x55555555u, 0x55555555u);
+	// A store that missed the window leaves this for the load to find.
+	h.SeedVu1VfBits(12, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu);
+	h.SetGpr64(reg::v0, 0x1122334455667788ull);
+	h.LoadProgram({
+		VSQI_C2(mask_xyzw, /*fs*/2, /*it*/1),
+		VLQI_C2(mask_xyzw, /*ft*/5, /*is*/3),
+	});
+	h.Run();
+	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'x'), 0x0BADF00Du);
+	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'y'), 0x600DCAFEu);
+	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'z'), 0x13572468u);
+	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'w'), 0x0F1E2D3Cu);
+	for (char l : {'x', 'y', 'z', 'w'})
+		EXPECT_EQ(h.GetVu0VfBitsJit(5, l), h.GetVu0VfBitsInterp(5, l));
+	EXPECT_EQ(h.GetVu0ViJit(1), 0x40Du);
+	EXPECT_EQ(h.GetVu0ViJit(3), 0x40Du);
+	EXPECT_EQ(h.GetGpr64Jit(reg::v0), 0x1122334455667788ull);
 }
 
 // =========================================================================
@@ -2342,20 +2379,15 @@ TEST(EeVu0Cop2Macro, PinnedV0SurvivesMacroMemoryOpsAndMicroDispatch)
 }
 
 // =========================================================================
-//  VE-08 — thin sync helpers (vu0SyncThin / vu0SyncRunAheadThin)
+//  VE-08 — thin sync helper (vu0SyncThin)
 // =========================================================================
-// These are the BL targets of the rec-emitted COP2 sync sites
-// (cop2EmitConditionalSync). Contract pinned here:
+// The BL target of the rec-emitted COP2 sync sites (cop2EmitConditionalSync).
+// Contract pinned here:
 //   - the emitted site owns the VPU_STAT gate (Tbz) and the cycle flush;
-//     the helpers do a bare delta clamp + CpuVU0->Execute tail-call.
-//   - dispatch DECISIONS are bit-identical to _vu0run's sync path:
-//     delta < 0 dispatches nothing; delta >= 0 dispatches (including
-//     Execute(0) on the exact variant — skipping delta == 0 shifts VU0
-//     run-ahead timing and moved the UYA stepdiff signature off the
-//     known-benign timer block, so VE-08 is wrapper thinning ONLY).
-//   - run-ahead floors the dispatch at 16 cycles (mirrors _vu0run /
-//     upstream CalculateMinRunCycles); the exact variant passes delta
-//     through untouched.
+//     the helper does a bare delta clamp + CpuVU0->Execute tail-call.
+//   - dispatch decisions are _vu0run's sync path's: delta < 0 dispatches
+//     nothing; delta >= 0 dispatches exactly delta, Execute(0) included.
+//     Nothing floors the grant: VU0 never runs past the EE's clock.
 
 class CaptureVU0CPU final : public BaseVUmicroCPU
 {
@@ -2411,26 +2443,16 @@ TEST(EeVu0SyncThin, NegativeDeltaDispatchesNothing)
 {
 	SyncThinFixture f(-5);
 	vu0SyncThin();
-	vu0SyncRunAheadThin();
 	EXPECT_EQ(f.mock.executeCalls, 0);
 }
 
 TEST(EeVu0SyncThin, ZeroDeltaMatchesVu0Run)
 {
-	// _vu0run parity: delta == 0 still dispatches — Execute(0) exact,
-	// Execute(16) with the run-ahead floor.
-	{
-		SyncThinFixture f(0);
-		vu0SyncThin();
-		EXPECT_EQ(f.mock.executeCalls, 1);
-		EXPECT_EQ(f.mock.lastCycles, 0u);
-	}
-	{
-		SyncThinFixture f(0);
-		vu0SyncRunAheadThin();
-		EXPECT_EQ(f.mock.executeCalls, 1);
-		EXPECT_EQ(f.mock.lastCycles, 16u);
-	}
+	// _vu0run parity: delta == 0 still dispatches, as Execute(0).
+	SyncThinFixture f(0);
+	vu0SyncThin();
+	EXPECT_EQ(f.mock.executeCalls, 1);
+	EXPECT_EQ(f.mock.lastCycles, 0u);
 }
 
 TEST(EeVu0SyncThin, ExactPassesSmallDeltaThrough)
@@ -2441,45 +2463,69 @@ TEST(EeVu0SyncThin, ExactPassesSmallDeltaThrough)
 	EXPECT_EQ(f.mock.lastCycles, 3u);
 }
 
-TEST(EeVu0SyncThin, RunAheadFloorsSmallDeltaTo16)
+TEST(EeVu0SyncThin, LargeDeltaPassesThrough)
 {
-	SyncThinFixture f(3);
-	vu0SyncRunAheadThin();
-	EXPECT_EQ(f.mock.executeCalls, 1);
-	EXPECT_EQ(f.mock.lastCycles, 16u);
+	SyncThinFixture f(5000);
+	vu0SyncThin();
+	EXPECT_EQ(f.mock.lastCycles, 5000u);
 }
 
-TEST(EeVu0SyncThin, RunAheadFloorBoundaryAt16)
+// An M-bit ends a VU0 run early, for the interlocked transfers that wait on
+// it. A sync waits on nothing: both engines' syncs run VU0 on past the M-bit
+// to the EE's clock.
+//
+// microVU tests its cycle budget only where a block ends, so it runs the
+// straight-line tail after the copy on to the E-bit within the same grant;
+// stops_mid_block is false for it.
+static void SyncRunsPastAnMBit(void (*sync)(), bool stops_mid_block = true)
 {
-	{
-		SyncThinFixture f(15);
-		vu0SyncRunAheadThin();
-		EXPECT_EQ(f.mock.lastCycles, 16u);
-	}
-	{
-		SyncThinFixture f(16);
-		vu0SyncRunAheadThin();
-		EXPECT_EQ(f.mock.lastCycles, 16u);
-	}
-	{
-		SyncThinFixture f(17);
-		vu0SyncRunAheadThin();
-		EXPECT_EQ(f.mock.lastCycles, 17u);
-	}
+	constexpr u32 kBase = 0x200;
+	EeRecTestHarness h;
+	h.EnableVu0Capture();
+	h.SeedVu0Microprogram(kBase, {
+		MBit(VuOp{VIBNE_L(vi::vi1, vi::vi0, -1), 0x000002FFu}), // a released wait loop
+		NopPair(),
+		VuOp{VMOVE_L(mask::xyzw, vf::vf10, vf::vf1), 0x000002FFu},
+		NopPair(), NopPair(), NopPair(), NopPair(), NopPair(), NopPair(),
+		EBitNopPair(),
+		NopPair(),
+	});
+	h.SeedVu0VfBits(1, 1, 2, 3, 4);
+	h.SeedVu0Vi(1, 0);
+	h.SeedVu0Vi(REG_TPC, kBase / 8);
+	h.SeedVu0Vi(REG_VPU_STAT, 1);
+	VU0.flags = 0;
+	cpuRegs.cycle = 0x100000;
+	VU0.cycle = cpuRegs.cycle - 6;
+
+	sync();
+
+	EXPECT_EQ(VU0.cycle, cpuRegs.cycle) << "VU0 stopped short of the EE's clock";
+	if (stops_mid_block)
+		EXPECT_EQ(VU0.VI[REG_VPU_STAT].UL & 1, 1u);
+	EXPECT_EQ(VU0.VF[10].UL[0], 1u);
+	EXPECT_EQ(VU0.VF[10].UL[3], 4u);
 }
 
-TEST(EeVu0SyncThin, LargeDeltaPassesThroughBothVariants)
+TEST(EeVu0SyncThin, RunsPastAnMBitToTheEeClock)
 {
-	{
-		SyncThinFixture f(5000);
-		vu0SyncThin();
-		EXPECT_EQ(f.mock.lastCycles, 5000u);
-	}
-	{
-		SyncThinFixture f(5000);
-		vu0SyncRunAheadThin();
-		EXPECT_EQ(f.mock.lastCycles, 5000u);
-	}
+	SyncRunsPastAnMBit(vu0SyncThin);
+}
+
+TEST(EeVu0SyncThin, InterpreterSyncRunsPastAnMBitToTheEeClock)
+{
+	SyncRunsPastAnMBit(vu0Sync);
+}
+
+// microVU0's Execute clears the M-flag on entry and its block sets it again
+// when the run ends at the M-bit; the sync reads it after each Execute.
+TEST(EeVu0SyncThin, MicroVu0RunsPastAnMBitToTheEeClock)
+{
+	ScopedMicroVu0 vu0;
+	const u64 executes = mvu_test_hooks::GetVu0ExecuteCount();
+	SyncRunsPastAnMBit(vu0SyncThin, false);
+	EXPECT_GE(mvu_test_hooks::GetVu0ExecuteCount() - executes, 2u)
+		<< "the sync made a single Execute call: VU0 has to stop at the M-bit and the sync go on past it";
 }
 
 // =========================================================================

@@ -1,64 +1,66 @@
-"""The per-game settings dictionary is matched by string key, not by type.
+"""A per-game setting lives in three places: the Swift table that writes it, the native
+list that Reset All and the library mark use, and the code that loads the game's file.
 
-PerGameSettingsPanel.save() builds it and ARMSX2WriteGameSettingsForIdentity
-reads it back one key at a time. A misspelled key still compiles and still
-runs, and the value falls back to whatever that key's default is, so nothing
-reports it. These tests compare the key sets instead.
+No compiler compares them. A key missing from the list survives Reset All, and a key that
+is never loaded shows as Same and gets overwritten.
 """
 
 import re
 import unittest
 
-from ios_source import CPP, SWIFT, block, read
+from ios_source import BRIDGE_DIR, at, read, store_text, swift, without_comments
 
 
-BRIDGE_MM = CPP / "ARMSX2Bridge.mm"
-PANEL = SWIFT / "Views/PerGameSettingsPanel.swift"
+TABLE = swift("PerGameOverrideTable.swift")
+SAVER = BRIDGE_DIR / "ARMSX2Bridge+GameSettingsSave.mm"
+LOADER = BRIDGE_DIR / "ARMSX2Bridge+GameSettings.mm"
 
-WRITER = "static void ARMSX2WriteGameSettingsForIdentity"
-BUILDER = "static NSMutableDictionary<NSString*, id>* ARMSX2BuildGlobalGameSettingsResult"
-OVERRIDES = "static void ARMSX2ApplyPerGameSettingsOverrides"
-SWIFT_DICT = "let settingsDict: [String: Any] = ["
-
-
-def setter_keys():
-    """Keys ARMSX2WriteGameSettingsForIdentity reads out of the dictionary."""
-    return set(re.findall(r's\[@"([A-Za-z]+)"\]', block(read(BRIDGE_MM), WRITER)))
-
-
-def getter_keys():
-    """Keys gameSettingsForISO puts into the dictionary it returns."""
-    source = read(BRIDGE_MM)
-    body = block(source, BUILDER) + block(source, OVERRIDES)
-    return (set(re.findall(r'@"([A-Za-z]+)"\s*:', body))
-            | set(re.findall(r'result\[@"([A-Za-z]+)"\]', body)))
+# Written or cleared next to the key that is loaded. PerGameShaderSelection loads the shader keys.
+COMPANIONS = {
+    ("EmuCore/CPU", "UseArm64Dynarec"),
+    ("ARMSX2iOS/PerGame", "ManualMTVU"),
+    ("ARMSX2iOS/PerGame", "ManualMTVUVersion"),
+    ("EmuCore/Speedhacks", "vuThread"),
+    ("EmuCore/CPU/Recompiler", "vu1Overflow"),
+    ("EmuCore/CPU/Recompiler", "vu1ExtraOverflow"),
+    ("EmuCore/CPU/Recompiler", "vu1SignOverflow"),
+    ("EmuCore/GS", "ShaderChainEnabled"),
+}
 
 
-def swift_keys():
-    """Keys PerGameSettingsPanel.save() puts into the dictionary it sends."""
-    source = read(PANEL)
-    start = source.index(SWIFT_DICT)
-    return set(re.findall(r'"([A-Za-z]+)"\s*:', source[start:source.index("\n        ]", start)]))
+def table_keys():
+    return set(re.findall(r'"([\w/]+)", "([\w.]+)"', without_comments(read(TABLE))))
+
+
+def fix_keys():
+    source = store_text()
+    start = at(source, "static let gameFixOptions", "the game fixes")
+    return {("EmuCore/Gamefixes", key)
+            for key in re.findall(r'key: "(\w+)"', source[start:source.index("\n    ]", start)])}
+
+
+def native_list(name):
+    source = read(SAVER)
+    start = at(source, name + "[] = {", "the native key list")
+    return set(re.findall(r'\{"([^"]+)", "([^"]+)"\}', source[start:source.index("\n};", start)]))
+
+
+def loaded_keys():
+    return set(re.findall(r'"([^"\n]+)",\s*"([^"\n]+)"', read(LOADER)))
 
 
 class PerGameSettingsKeys(unittest.TestCase):
     def test_the_keys_were_actually_found(self):
         # The checks below all pass on an empty set, so count the keys first.
-        self.assertGreater(len(setter_keys()), 30)
-        self.assertGreater(len(swift_keys()), 30)
-        self.assertGreater(len(getter_keys()), 30)
+        self.assertGreater(len(table_keys()), 70)
+        self.assertEqual(len(fix_keys()), 16)
 
-    def test_swift_writes_exactly_what_the_bridge_reads(self):
-        sent, read_back = swift_keys(), setter_keys()
-        self.assertEqual(sent - read_back, set(), "Swift sends keys the bridge ignores")
-        self.assertEqual(read_back - sent, set(), "the bridge reads keys Swift never sends")
+    def test_reset_all_knows_every_key_a_row_writes(self):
+        known = native_list("kARMSX2PerGameSettingKeys") | native_list("kARMSX2PerGameResetOnlyKeys")
+        self.assertEqual((table_keys() | fix_keys()) - known, set())
 
-    def test_the_getter_can_be_fed_back_to_the_setter(self):
-        # setGameSettings(gameSettings(forISO:), forISO:) is an easy call to write.
-        # A key the setter reads but the getter leaves out arrives as nil, and for
-        # an override flag nil means delete.
-        missing = setter_keys() - getter_keys()
-        self.assertEqual(missing, set(), "getter does not emit: %s" % sorted(missing))
+    def test_every_key_a_row_writes_is_loaded(self):
+        self.assertEqual(table_keys() - COMPANIONS - loaded_keys(), set())
 
 
 if __name__ == "__main__":

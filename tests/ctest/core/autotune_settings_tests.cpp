@@ -18,8 +18,6 @@ namespace
 	constexpr const char* UPSCALE = "upscale_multiplier";
 } // namespace
 
-// ---------------------------------------------------------------------------------------------- trial layer
-
 TEST(AutoTuneTrialLayer, SitsAboveTheGameLayerAndBelowTheCommandLine)
 {
 	MemorySettingsInterface base, game, trial, cmdline;
@@ -45,19 +43,19 @@ TEST(AutoTuneTrialLayer, SitsAboveTheGameLayerAndBelowTheCommandLine)
 TEST(AutoTuneTrialLayer, ClearingAKeyShowsTheGameValueAgain)
 {
 	MemorySettingsInterface base, game, trial;
-	game.SetBoolValue("EmuCore/Speedhacks", "iopThread", false);
+	game.SetBoolValue("EmuCore/Speedhacks", "DynamicEECycleRate", false);
 
 	LayeredSettingsInterface layered;
 	layered.SetLayer(LayeredSettingsInterface::LAYER_BASE, &base);
 	layered.SetLayer(LayeredSettingsInterface::LAYER_GAME, &game);
 	layered.SetLayer(LayeredSettingsInterface::LAYER_AUTOTUNE, &trial);
 
-	trial.SetBoolValue("EmuCore/Speedhacks", "iopThread", true);
-	EXPECT_TRUE(layered.GetBoolValue("EmuCore/Speedhacks", "iopThread", false));
-	EXPECT_TRUE(layered.ContainsValue("EmuCore/Speedhacks", "iopThread"));
+	trial.SetBoolValue("EmuCore/Speedhacks", "DynamicEECycleRate", true);
+	EXPECT_TRUE(layered.GetBoolValue("EmuCore/Speedhacks", "DynamicEECycleRate", false));
+	EXPECT_TRUE(layered.ContainsValue("EmuCore/Speedhacks", "DynamicEECycleRate"));
 
-	trial.DeleteValue("EmuCore/Speedhacks", "iopThread");
-	EXPECT_FALSE(layered.GetBoolValue("EmuCore/Speedhacks", "iopThread", true));
+	trial.DeleteValue("EmuCore/Speedhacks", "DynamicEECycleRate");
+	EXPECT_FALSE(layered.GetBoolValue("EmuCore/Speedhacks", "DynamicEECycleRate", true));
 }
 
 TEST(AutoTuneTrialLayer, SurvivesTheGameLayerBeingRebuilt)
@@ -74,7 +72,6 @@ TEST(AutoTuneTrialLayer, SurvivesTheGameLayerBeingRebuilt)
 	layered.SetLayer(LayeredSettingsInterface::LAYER_AUTOTUNE, &trial);
 	trial.SetFloatValue(GS, UPSCALE, 2.0f);
 
-	// The game file is reloaded: new object, new contents.
 	auto reloaded = std::make_unique<MemorySettingsInterface>();
 	reloaded->SetFloatValue(GS, UPSCALE, 5.0f);
 	layered.SetLayer(LayeredSettingsInterface::LAYER_GAME, reloaded.get());
@@ -122,8 +119,6 @@ TEST(AutoTuneTrialLayer, TheHostInstallsAndRemovesIt)
 	}
 	EXPECT_EQ(Host::GetStringSettingValue("EmuCore", "AutoTuneProbe", "none"), "none");
 }
-
-// ---------------------------------------------------------------------------------------------- the switch
 
 TEST(AutoTuneSetting, IsOffByDefaultAndReadFromEmuCore)
 {

@@ -34,34 +34,38 @@ import com.armsx2.i18n.str
 import com.armsx2.ui.InGameOverlay
 import org.json.JSONObject
 
-/** Why a settings row is tinted. */
 enum class OverrideMark {
     None,
 
     /** The value is what the game database sets for the game being edited. */
     GameDb,
 
-    /** The value is not a default: not what it was when the app was installed, or the player's own
-     *  where the game database would have set another. */
+    /** On a game's screen, the game's own value. On the global screen, a value that is not what it
+     *  was when the app was installed. */
     User,
 }
 
 /**
  * Which mark a row gets. A row always shows what the game really runs.
  *
- * Purple when that value comes from the game database. Red when it is not a default: it differs
- * from the factory default, whether it was changed globally or for this game, or the player put
- * their own value where the database would have set another ([overridesDatabase]; for a setting
- * the database sets, the default is the database's value, so that is red even if the player's
- * value happens to be the factory default). Otherwise no mark.
+ * Purple when that value comes from the game database. Red when the player put their own value
+ * where the database would have set another ([overridesDatabase]).
+ *
+ * Otherwise, on a game's screen ([gamesOwn] not null), red when the game has its own value for the
+ * setting, whatever the value, and no mark when it follows the global setting, whatever that is.
+ * A game's own value can equal the factory default or the global value, and an inherited one can
+ * differ from both, so neither comparison can tell the two apart. On the global screen, red when
+ * the value is not the factory default.
  */
 internal fun decideMark(
     gameDbSetsIt: Boolean,
     overridesDatabase: Boolean,
     differsFromDefault: Boolean,
+    gamesOwn: Boolean? = null,
 ): OverrideMark = when {
     gameDbSetsIt -> OverrideMark.GameDb
-    overridesDatabase || differsFromDefault -> OverrideMark.User
+    overridesDatabase || gamesOwn == true -> OverrideMark.User
+    gamesOwn == null && differsFromDefault -> OverrideMark.User
     else -> OverrideMark.None
 }
 
@@ -72,11 +76,11 @@ internal fun decideMark(
  * widgets), which is also the key the per-game store and the Reset buttons use. Keying on that
  * rather than on a Kotlin property keeps this independent of how [Settings] is grouped.
  *
- * Built lazily from [InGameOverlay]'s settings, scope and serial, which every settings tab already
- * edits, and kept until one of them changes: [current] hands every row on a screen the same
- * instance, so the work below runs once per change rather than once per row. The settings it is
- * given are what the screen shows, which on a game's screen already has the database's values in
- * it ([ConfigStore.resolveForDisplay]); which entries apply is decided on what is stored.
+ * [current] builds one instance from [InGameOverlay]'s settings, scope and serial and reuses it
+ * until one of them changes, so the work runs once per change rather than once per row. The
+ * settings it holds are what the screen shows, which on a game's screen already include the
+ * database's values ([ConfigStore.resolveForDisplay]); which entries apply is decided on what is
+ * stored.
  */
 internal class OverrideMarks private constructor(
     private val settings: Settings,
@@ -97,11 +101,15 @@ internal class OverrideMarks private constructor(
     /** Whether the game database has anything to say about the game on screen. */
     val hasGameDb: Boolean get() = gameDb != null
 
+    /** Whether this is a game's screen, where the red mark is the game's own value. */
+    val forGame: Boolean get() = gameKey != null
+
     fun markFor(field: String): OverrideMark = marks.getOrPut(field) {
         decideMark(
             gameDbSetsIt = gameDb?.drives(field) == true,
             overridesDatabase = gameDb?.outranks(field) == true,
             differsFromDefault = valueDiffers(json.opt(field), DEFAULTS.opt(field)),
+            gamesOwn = gameKey?.let { overrides?.has(field) == true },
         )
     }
 
@@ -189,8 +197,8 @@ internal class OverrideMarks private constructor(
     }
 }
 
-/** Soft purple. Next to the red it stays apart under red-green colour blindness (purple reads as
- *  blue, the red as tan), where the green it replaced did not. */
+/** Soft purple. Next to the red it stays distinguishable under red-green colour blindness (purple
+ *  reads as blue, the red as tan). */
 private val GameDbTint = Color(0xFFA384DB)
 
 /** Dusty rose rather than a warning red: this is a note that something was changed, not an error. */
@@ -206,7 +214,6 @@ private const val TINTED_MIN_FILL_ALPHA = 0.60f
 
 private val MARKER_SIZE = 8.dp
 
-/** Space between the marker and the label it sits beside. */
 private val MARKER_GAP = 3.dp
 
 internal class RowTint(val container: Color, val border: Color, val mark: OverrideMark = OverrideMark.None)
@@ -283,7 +290,7 @@ internal fun OverrideLegend(modifier: Modifier = Modifier, inset: Dp = 8.dp) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (marks.hasGameDb) LegendItem(OverrideMark.GameDb, str("legend.gameDb"), Modifier.weight(1f, fill = false))
-        LegendItem(OverrideMark.User, str("legend.changed"), Modifier.weight(1f, fill = false))
+        LegendItem(OverrideMark.User, str(if (marks.forGame) "legend.gameOwn" else "legend.changed"), Modifier.weight(1f, fill = false))
     }
 }
 

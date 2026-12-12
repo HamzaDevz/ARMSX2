@@ -42,9 +42,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Arcade controls: what each pad button does on an arcade game's cabinet (ArcadeControls). In All Settings >
- * Controls ([pickGame]): the layout for every arcade game (All arcade games), or any arcade game's own in the
- * library, the one being played first. In the pause menu's Controls: the game being played ([gameId]).
+ * Arcade controls: what each pad button does on an arcade game's cabinet (ArcadeControls).
+ * With [pickGame] (All Settings > Controls) the player picks the layout shared by every arcade game or
+ * one game's own, starting on [gameId] if given. Without it (pause menu) the section edits the game
+ * being played ([gameId]).
  */
 @Composable
 internal fun ArcadeControlsSection(gameId: String?, pickGame: Boolean) {
@@ -86,7 +87,7 @@ internal fun ArcadeControlsSection(gameId: String?, pickGame: Boolean) {
     }
 }
 
-/** The All arcade games layout: the pad button each pad button acts as, in every arcade game. */
+/** The layout shared by all arcade games: each pad button can be remapped to another pad button. */
 @Composable
 private fun GlobalLayoutRows() {
     val tick = remember { mutableIntStateOf(0) }
@@ -234,6 +235,11 @@ private fun ArcadeLayoutRows(gameId: String) {
 /** A row: a name, and what it is set to; [highlight] when the player changed it. */
 @Composable
 private fun ArcadeValueRow(label: String, value: String, highlight: Boolean, id: String, enabled: Boolean, onClick: () -> Unit) {
+    // PS2 Mode: the button and what it does, as a row of its list.
+    com.armsx2.ui.ps2.LocalPs2Collector.current?.let { c ->
+        com.armsx2.ui.ps2.Ps2Collected(c, com.armsx2.ui.ps2.Ps2Node.Action(id, label, sub = value) { if (enabled) onClick() })
+        return
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -284,6 +290,12 @@ private fun ArcadePicker(
     onDismiss: () -> Unit,
     extra: String?,
 ) {
+    // PS2 Mode: one of its own lists.
+    if (com.armsx2.ui.ps2.ps2Showing()) {
+        val entries = items.map { (name, value) -> name to selected(value) } + listOfNotNull(extra?.let { it to selected(null) })
+        com.armsx2.ui.ps2.Ps2PickList(layer, title, entries, onPick = { i -> onPick(items.getOrNull(i)?.second) }, onDismiss = onDismiss)
+        return
+    }
     // A plain scrolling Column, not a LazyColumn: the pad's navigation only knows composed rows.
     com.armsx2.ui.common.PadModal(key = layer, onDismiss = onDismiss) {
         Surface(

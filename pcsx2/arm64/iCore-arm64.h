@@ -165,6 +165,16 @@ static constexpr u32 NEON_RESERVED_EEFPU_UNSCALE = 11;
 static constexpr u32 NEON_RESERVED_COP2_CLAMPMAX = 25;
 static constexpr u32 NEON_RESERVED_COP2_CLAMPMIN = 26;
 
+// q21/q22 carry a run of COP2 macro FMACs' MAC and STATUS bits between the
+// FMACs and the point where the run is written to VU0 (cop2FlagRunClose in
+// iCOP2-arm64.cpp): q21 the OR of every FMAC's weighted flag lanes so far,
+// q22 the last FMAC's. Out of the allocator's pool, like q25/q26. They are
+// caller-saved: every C call closes the run first, and the fastmem fault
+// thunk saves them while a run is open (vtlbGetLiveRegisterMasks). Macro-mode
+// microVU emitters stay in q0-q3.
+static constexpr u32 NEON_RESERVED_COP2_FLAGRUN_ALL = 21;
+static constexpr u32 NEON_RESERVED_COP2_FLAGRUN_LAST = 22;
+
 // x86 type aliases — used by shared analysis code (iR5900Analysis.cpp)
 #define XMMTYPE_TEMP    NEONTYPE_TEMP
 #define XMMTYPE_GPRREG  NEONTYPE_GPRREG
@@ -204,14 +214,15 @@ struct _arm64neonregs
 // ARM64 GPR allocator functions
 
 // The allocator's state is per thread: the EE JIT, the IOP JIT and mVU's COP2 macro mode share this
-// allocator, and with the IOP on its own thread (IOP thread design, Threaded mode) an EE block and an IOP
-// block compile at the same time. A compile clears the maps when it starts and uses them until it ends, and
-// never reads them from another thread. Everything a compile keeps here is therefore thread_local: the two
-// maps, the copies a branch saves and restores, the liveness info of the instruction being compiled, and
-// the allocation counters (and g_arm64checknext in iCore-arm64.cpp).
+// allocator, and with the IOP on its own thread an EE block and an IOP block compile at the same time.
+// A compile clears the maps when it starts and never reads them from another thread, so everything it
+// keeps here is thread_local: the two maps, the copies a branch saves and restores, the liveness info of
+// the instruction being compiled, and the allocation counters (and g_arm64checknext in iCore-arm64.cpp).
 extern thread_local _arm64gprregs arm64gprs[NUM_ARM_GPR_REGS], s_saveArm64GPRregs[NUM_ARM_GPR_REGS];
 
 bool _isAllocatableArm64GPR(int armreg);
+// Bit n set = x_n is in the pool ARM64TYPE_PSX values are allocated from.
+uint32_t _iopAllocatableMask();
 void _initArm64GPRregs();
 int _getFreeArm64GPR(int mode, u32 pool);
 int _allocArm64GPR(int type, int reg, int mode);

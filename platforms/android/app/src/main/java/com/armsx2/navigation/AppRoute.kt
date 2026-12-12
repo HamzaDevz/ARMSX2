@@ -15,8 +15,11 @@ sealed interface AppRoute {
     // returnToArcade: opened from the arcade screen's BIOS step, so Back goes back there.
     data class BiosManager(val game: GameInfo? = null, val returnToArcade: Boolean = false) : AppRoute
     data class MemoryCardManager(val game: GameInfo? = null) : AppRoute
-    data object SaveManager : AppRoute
+    // Every game's saves, grouped by game. focusSerial scrolls the list to one game's section (the
+    // library's long-press menu); null, from the drawer, opens at the top. It is the same list either way.
+    data class SaveManager(val focusSerial: String? = null) : AppRoute
     data object ControllerManager : AppRoute
+    data object ControllerPreview : AppRoute
     data object PatchManager : AppRoute
     data object TextureManager : AppRoute
     data object Arcade : AppRoute
@@ -62,9 +65,20 @@ object UiNavigator {
 
     fun home() = navigate(AppRoute.Home)
 
+    /**
+     * A step back inside the current screen, taken before leaving it: a list the screen opened
+     * within itself (a game's achievements on the RetroAchievements screen). The screen sets it
+     * while that list is open and clears it when it closes or leaves.
+     */
+    var innerBack: (() -> Unit)? = null
+
     fun back(): Boolean {
         if (drawerOpen.value) {
             drawerOpen.value = false
+            return true
+        }
+        innerBack?.let {
+            it()
             return true
         }
         when (val current = route.value) {
@@ -74,6 +88,10 @@ object UiNavigator {
             }
             AppRoute.About -> {
                 route.value = AppRoute.Settings(SettingsCategory.General)
+                return true
+            }
+            AppRoute.ControllerPreview -> {
+                route.value = AppRoute.Settings(SettingsCategory.Controls)
                 return true
             }
             AppRoute.Home -> Unit

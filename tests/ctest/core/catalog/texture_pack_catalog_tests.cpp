@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
-// The texture-pack catalog: parsing the one textures.json (both the live file's shape and the
-// unified one ps2ktxpak compiles), the rules that drop a bad entry, loading with mirrors and the
+// The texture-pack catalog: parsing catalog.json (the shape ps2ktxpak compiles, and the older
+// textures.json shape with no creators), the rules that drop a bad entry, loading with mirrors and the
 // saved copy, and the popularity counter. The fixtures are trimmed copies of the live file
 // captured 2026-10-08 and of the file `ps2ktxpak compile catalog` writes.
 
@@ -72,10 +72,6 @@ namespace
 	const std::vector<std::string> kMirrors = TexturePackCatalog::DefaultMirrors();
 } // namespace
 
-// ------------------------------------------------------------------------------------------
-// The live file (before creators were added)
-// ------------------------------------------------------------------------------------------
-
 TEST(TexturePackCatalogParse, TheLiveFileParses)
 {
 	std::string error;
@@ -132,10 +128,6 @@ TEST(TexturePackCatalogParse, TheLiveFileKeepsMultipleSerialsAndPreviews)
 	const TexturePack& gta = result->packs[3];
 	EXPECT_EQ(gta.preview_urls, std::vector<std::string>{"https://i.imgur.com/RRDySLw.png"});
 }
-
-// ------------------------------------------------------------------------------------------
-// The unified file
-// ------------------------------------------------------------------------------------------
 
 TEST(TexturePackCatalogParse, TheUnifiedFileCarriesCreatorsTypeAndCompleteness)
 {
@@ -221,10 +213,6 @@ TEST(TexturePackCatalogParse, ACreatorsFieldThatIsNotAListCountsAsAbsent)
 	ASSERT_EQ(pack->creators.size(), 1u);
 	EXPECT_EQ(pack->creators[0].name, "A");
 }
-
-// ------------------------------------------------------------------------------------------
-// Field rules
-// ------------------------------------------------------------------------------------------
 
 TEST(TexturePackCatalogParse, NormalisesWhatTheCatalogSays)
 {
@@ -380,10 +368,6 @@ TEST(TexturePackCatalogParse, AcceptsAByteOrderMark)
 	EXPECT_TRUE(Parse("\xEF\xBB\xBF" + Catalog2({BaseEntry()})).has_value());
 }
 
-// ------------------------------------------------------------------------------------------
-// Matching packs to games
-// ------------------------------------------------------------------------------------------
-
 TEST(TexturePackLookup, NormalizeSerialAcceptsTheSpellingsPeopleType)
 {
 	EXPECT_EQ(NormalizeSerial("SLUS-21410"), "SLUS-21410");
@@ -433,10 +417,6 @@ TEST(TexturePackLookup, FindPacksForSerial)
 	EXPECT_TRUE(FindPacksForSerial(result->packs, "SLPM-12345").empty());
 }
 
-// ------------------------------------------------------------------------------------------
-// Loading: mirrors and the saved copy
-// ------------------------------------------------------------------------------------------
-
 namespace
 {
 	const std::string kGoodBody = Catalog2({BaseEntry()});
@@ -457,7 +437,7 @@ TEST(TexturePackCatalogLoad, FetchesTheFirstMirrorAndSavesIt)
 	ASSERT_EQ(result.packs.size(), 1u);
 	EXPECT_EQ(http.RequestCount(kMirrors[0]), 1u);
 	EXPECT_EQ(http.RequestCount(kMirrors[1]), 0u);
-	EXPECT_EQ(ReadFileOrEmpty(temp.File("cache/textures-v2.json")), kGoodBody);
+	EXPECT_EQ(ReadFileOrEmpty(temp.File("cache/catalog.json")), kGoodBody);
 
 	// It asks for JSON, in our name.
 	const auto requests = http.Requests();
@@ -552,7 +532,7 @@ TEST(TexturePackCatalogLoad, FallsThroughToTheNextMirror)
 		ASSERT_TRUE(result.IsOk()) << c.what << ": " << result.error;
 		EXPECT_EQ(result.source, TexturePackCatalog::Source::Network) << c.what;
 		EXPECT_EQ(http.RequestCount(kMirrors[1]), 1u) << c.what;
-		EXPECT_EQ(ReadFileOrEmpty(temp.File("cache/textures-v2.json")), kGoodBody) << c.what;
+		EXPECT_EQ(ReadFileOrEmpty(temp.File("cache/catalog.json")), kGoodBody) << c.what;
 	}
 }
 
@@ -575,7 +555,7 @@ TEST(TexturePackCatalogLoad, WhenEveryMirrorFailsTheOldCopyIsStillOffered)
 	http.Status(kMirrors[0], 500).Fail(kMirrors[1], "no route to host");
 
 	TexturePackCatalog::Config config;
-	config.cache_max_age = std::chrono::seconds(0); // treat the copy as old
+	config.cache_max_age = std::chrono::seconds(0);
 	TexturePackCatalog catalog(http, cache, config);
 
 	const auto result = catalog.Load();
@@ -646,12 +626,12 @@ TEST(TexturePackCatalogLoad, ACancelledLoadSaysSo)
 	EXPECT_FALSE(result.IsOk());
 	EXPECT_TRUE(result.cancelled);
 	EXPECT_TRUE(http.Requests().empty());
-	EXPECT_TRUE(ReadFileOrEmpty(temp.File("cache/textures-v2.json")).empty());
+	EXPECT_TRUE(ReadFileOrEmpty(temp.File("cache/catalog.json")).empty());
 }
 
 TEST(TexturePackCatalogLoad, OnlyEverAsksForTheCatalog)
 {
-	// One file carries the creators now; the old links file must not be requested.
+	// Creators come from the catalog file itself; the old links file must not be requested.
 	ScopedTempDir temp;
 	FakeFetcher http;
 	http.Status(kMirrors[0], 500).Ok(kMirrors[1], kGoodBody);
@@ -663,13 +643,9 @@ TEST(TexturePackCatalogLoad, OnlyEverAsksForTheCatalog)
 
 TEST(TexturePackCatalogLoad, TheMirrorsAreTheDocumentedOnes)
 {
-	EXPECT_EQ(kMirrors, (std::vector<std::string>{"https://dl.ps2ktxpak.net/textures.json",
-						  "https://f005.backblazeb2.com/file/armsx2-textures/textures.json"}));
+	EXPECT_EQ(kMirrors, (std::vector<std::string>{"https://dl.ps2ktxpak.net/catalog.json",
+						  "https://f005.backblazeb2.com/file/armsx2-textures/catalog.json"}));
 }
-
-// ------------------------------------------------------------------------------------------
-// Popularity
-// ------------------------------------------------------------------------------------------
 
 TEST(TexturePackPopularity, ParsesTheLiveList)
 {

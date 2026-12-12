@@ -9,12 +9,15 @@
 #include "GS.h"
 #include "GS/GSRegs.h"
 #include "MTGS.h"
+#include "Config.h"
+#include "GifRoomWait.h"
+#include "common/HostSys.h"
 
 // FIXME common path ?
 #include "common/boost_spsc_queue.hpp"
 
 struct GS_Packet;
-extern void Gif_MTGS_Wait(bool isMTVU);
+extern void Gif_MTGS_Wait();
 extern void Gif_FinishIRQ();
 extern bool Gif_HandlerAD(u8* pMem);
 extern void Gif_HandlerAD_MTVU(u8* pMem);
@@ -129,9 +132,11 @@ struct Gif_Tag
 		// get upper nibbles, interleave with lower nibbles, clear upper bits from low nibbles
 		vregs = vandq_u8(vzip1q_u8(vregs, vshrq_n_u8(vregs, 4)), vdupq_n_u8(0x0F));
 
-		// compare with GIF_REG_A_D, set hasAD if any lanes passed
-		const uint8x16_t comp = vceqq_u8(vregs, vdupq_n_u8(GIF_REG_A_D));
-		hasAD = vmaxvq_u8(comp) & 1;
+		// hasAD via a zero-nibble test on regs ^ 0xE...E (nibbles past nRegs were cleared, so they become 0xE
+		// and never match). Stays in GPRs, no vector compare.
+		static_assert(GIF_REG_A_D == 0xE);
+		const u64 x = REGS64 ^ 0xEEEEEEEEEEEEEEEEULL;
+		hasAD = ((x - 0x1111111111111111ULL) & ~x & 0x8888888888888888ULL) != 0;
 
 		// write out unpacked registers
 		vst1q_u8(regs, vregs);
@@ -206,6 +211,16 @@ namespace gif_test_hooks
 	// When true, Gif_Unit::checkPaths(p1=true, ...) reports path 1 as busy.
 	// Used by EeVu1Vif's Mscalf-stall test to force the GIF-busy code path.
 	extern bool g_force_path1_busy;
+
+	// When non-null, every completed GS packet is recorded here (its path and
+	// size in bytes) instead of going to MTGS, so a test sees the order in
+	// which the GIF unit granted the paths without a GS thread.
+	struct GsPacket
+	{
+		u32 path;
+		u32 size;
+	};
+	extern std::vector<GsPacket>* g_gs_packet_sink;
 }
 #endif
 
@@ -217,11 +232,13 @@ struct Gif_Path_MTVU
 	// memory overhead. Note the struct is instantied 3 times (for each gif
 	// path)
 	ringbuffer_base<GS_Packet, MTGS::RingBufferSize / 2> gsPackQueue;
+	GifRoomWait roomWait; // Path 1: VU1 waits here for the GS thread to read the buffer
 	Gif_Path_MTVU() { Reset(); }
 	void Reset()
 	{
 		fakePackets = 0;
 		gsPackQueue.reset();
+		roomWait.Reset();
 		fakePacket.Reset();
 		fakePacket.size = ~0u; // Used to indicate that its a fake packet
 	}
@@ -282,17 +299,30 @@ struct Gif_Path
 	bool hasDataRemaining() const { return curOffset < curSize; }
 	bool isDone() const { return isMTVU() ? !mtvu.fakePackets : (!hasDataRemaining() && (state == GIF_PATH_IDLE || state == GIF_PATH_WAIT)); }
 
-	// Waits on the MTGS to process gs packets
-	void mtgsReadWait()
+	// Waits until the GS thread has read this path down to at most `mark` unread bytes (readAmount, without
+	// gsPack.readAmount).
+	void mtgsReadWait(s32 mark)
 	{
-		if (IsDevBuild)
+		while (readAmount.load(std::memory_order_acquire) > mark)
 		{
-			DevCon.WriteLn(Color_Red, "Gif Path[%d] - MTGS Wait! [r=0x%x]", idx + 1, getReadAmount());
-			Gif_MTGS_Wait(isMTVU());
-			DevCon.WriteLn(Color_Green, "Gif Path[%d] - MTGS Wait! [r=0x%x]", idx + 1, getReadAmount());
-			return;
+			if (IsDevBuild)
+				DevCon.WriteLn(Color_Red, "Gif Path[%d] - MTGS Wait! [r=0x%x]", idx + 1, getReadAmount());
+			if (isMTVU())
+			{
+				// Wait for room to spare, an eighth of the buffer more than this write needs, so that VU1 sleeps
+				// once per batch of packets read. A mark below 0 cannot be met: one VU1 program has written more
+				// than the room in front of it.
+				pxAssertRel(mark >= 0, "VU1 program larger than the room in GIF path 1");
+				mtvu.roomWait.Wait(readAmount, std::max<s32>(mark - static_cast<s32>(buffLimit / 8), 0),
+					[]() { MTGS::NotifyOfVU1Work(); });
+			}
+			else
+			{
+				Gif_MTGS_Wait();
+			}
+			if (IsDevBuild)
+				DevCon.WriteLn(Color_Green, "Gif Path[%d] - MTGS Wait! [r=0x%x]", idx + 1, getReadAmount());
 		}
-		Gif_MTGS_Wait(isMTVU());
 	}
 
 	// Moves packet data to start of buffer
@@ -304,13 +334,8 @@ struct Gif_Path
 		s32 intersect = sizeToAdd - offset;
 		if (intersect < 0)
 			intersect = 0;
-		for (;;)
-		{
-			s32 frontFree = offset - getReadAmount();
-			if (frontFree >= sizeToAdd - intersect)
-				break;
-			mtgsReadWait();
-		}
+		// The GS thread must have read the front of the buffer the packet moves to.
+		mtgsReadWait(offset - gsPack.readAmount - (sizeToAdd - intersect));
 		if (offset < (s32)buffLimit)
 		{ // Needed for correct readAmount values
 			if (isMTVU())
@@ -350,16 +375,10 @@ struct Gif_Path
 			GUNIT_LOG("CopyGSPacketData: Realigning packet!");
 			RealignPacket();
 		}
-		for (;;)
-		{
-			s32 offset = curOffset - gsPack.size;
-			s32 readPos = offset - getReadAmount();
-			if (readPos >= 0)
-				break; // MTGS is reading in back of curOffset
-			if ((s32)buffLimit + readPos > (s32)curSize + (s32)size)
-				break;      // Enough free front space
-			mtgsReadWait(); // Let MTGS run to free up buffer space
-		}
+		// Room when the GS thread reads behind the packet's start, or far enough ahead of it to leave space for
+		// `size` more bytes before the limit.
+		const s32 start = curOffset - gsPack.size - gsPack.readAmount;
+		mtgsReadWait(std::max(start, (s32)buffLimit + start - (s32)curSize - (s32)size - 1));
 		pxAssertMsg(curSize + size <= buffSize, "Gif Path Buffer Overflow!");
 		memcpy(&buffer[curSize], pMem, size);
 		curSize += size;
@@ -572,8 +591,15 @@ struct Gif_Unit
 		, lastTranType(GIF_TRANS_INVALID)
 	{
 		gifPath[0].Init(GIF_PATH_1, _1mb * 9, _1mb + _1kb);
-		gifPath[1].Init(GIF_PATH_2, _1mb * 9, _1mb + _1kb);
-		gifPath[2].Init(GIF_PATH_3, _1mb * 9, _1mb + _1kb);
+		gifPath[1].Init(GIF_PATH_2, EePathBufferBytes(GetPhysicalMemory()), _1mb + _1kb);
+		gifPath[2].Init(GIF_PATH_3, EePathBufferBytes(GetPhysicalMemory()), _1mb + _1kb);
+	}
+
+	// Path 2/3 buffer size for `physical_memory` bytes of RAM (0 if unknown): 32 MB, or 9 MB below
+	// LOW_MEMORY_HOST_BYTES.
+	static constexpr u32 EePathBufferBytes(u64 physical_memory)
+	{
+		return (physical_memory == 0 || physical_memory >= Pcsx2Config::LOW_MEMORY_HOST_BYTES) ? _1mb * 32 : _1mb * 9;
 	}
 
 	// Enable softReset when resetting during game emulation
@@ -611,6 +637,13 @@ struct Gif_Unit
 	// Adds a finished GS Packet to the MTGS ring buffer
 	__fi void AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 	{
+#ifdef PCSX2_RECOMPILER_TESTS
+		if (gif_test_hooks::g_gs_packet_sink)
+		{
+			gif_test_hooks::g_gs_packet_sink->push_back({static_cast<u32>(path), gsPack.size});
+			return;
+		}
+#endif
 		if (gsPack.size == ~0u)
 			Gif_AddGSPacketMTVU(gsPack, path);
 		else

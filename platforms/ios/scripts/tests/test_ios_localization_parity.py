@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[2]
-RESOURCES_DIR = ROOT_DIR / "app/src/main/assets/resources"
+from ios_source import ASSETS, IOS_ROOT, swift
+
+RESOURCES_DIR = ASSETS / "resources"
 XSTRINGS_PATH = RESOURCES_DIR / "Localizable.xcstrings"
-INFO_PLIST_PATH = ROOT_DIR / "app/src/main/cpp/Info.plist.in"
-APP_LANGUAGE_PATH = ROOT_DIR / "app/src/main/swift/Models/AppLanguage.swift"
+INFO_PLIST_PATH = IOS_ROOT / "Info.plist.in"
+APP_LANGUAGE_PATH = swift("AppLanguage.swift")
 
 EXPECTED_LANGUAGES = ["en", "zh-Hans", "ar", "es", "fr", "de", "it", "pt", "ja", "ko"]
 
@@ -22,7 +23,7 @@ class TestLocalizationParity(unittest.TestCase):
         self.assertEqual(data.get("version"), "1.1")
         self.assertEqual(data.get("sourceLanguage"), "en")
         self.assertIn("strings", data)
-        self.assertEqual(len(data["strings"]), 708)
+        self.assertEqual(len(data["strings"]), 2744)
 
     def test_info_plist_cfbundlelocalizations(self):
         self.assertTrue(INFO_PLIST_PATH.exists(), f"Missing {INFO_PLIST_PATH}")
@@ -92,8 +93,8 @@ class TestLocalizationParity(unittest.TestCase):
             ("VM is currently running.\nShut down and start %@?", ["%@"]),
             ("The game database is setting this for %@.", ["%@"]),
             ("The game database is setting this for this game.", []),
-            ("Saved for %1$@. %2$@", ["%1$@", "%2$@"]),
-            ("Default restores global settings; other presets change only their listed settings.", []),
+            ("All games: %@", ["%@"]),
+            ("A check mark means your picture already matches. You see what changes before anything happens.", []),
             ("%@ s", ["%@"]),
             ("Last updated %@", ["%@"]),
         ]

@@ -5,17 +5,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace
 {
-	// The selector range the speedhack has always had.
+	// Selector range of the EE cycle-rate speedhack.
 	constexpr int kMinSelector = -3;
 	constexpr int kMaxSelector = 3;
 
-	// Ratios are dimensionless and mostly land under 2. This is not a plausibility
-	// check, it is a "the sampler produced garbage" check: anything past it means a
-	// counter wrapped or a divisor was near zero, and the window is thrown away
-	// rather than repaired.
+	// Ratios are dimensionless and normally under 2. A ratio past this means a counter
+	// wrapped or a divisor was near zero; the window is discarded, not repaired.
 	constexpr float kMaxRatio = 1.0e4f;
 
 	s8 ClampSelector(s8 selector)
@@ -39,6 +38,24 @@ void EECycleRateController::Reset(s8 baseline)
 	m_last_p90 = 0;
 	m_transitions = 0;
 	m_ineffective_count = 0;
+	m_upshift_factor = 1;
+	m_inhibit_factor = 1;
+	m_up_since = -1.0;
+	EnterWarmup();
+}
+
+void EECycleRateController::Restart(s8 baseline)
+{
+	m_baseline = ClampSelector(baseline);
+	m_effective = m_baseline;
+	ClearDwell();
+	ClearEffectiveness();
+	m_last_p90 = 0;
+	// Counters the caller folds into the session at every reset, not backoff.
+	m_transitions = 0;
+	m_ineffective_count = 0;
+	// The baseline coming back is not a step up the governor took.
+	m_up_since = -1.0;
 	EnterWarmup();
 }
 
@@ -67,6 +84,17 @@ EECycleRateController::Snapshot EECycleRateController::GetSnapshot() const
 	s.transitions = m_transitions;
 	s.ineffective_count = m_ineffective_count;
 	return s;
+}
+
+float EECycleRateController::UpshiftWorkRatio(s8 selector)
+{
+	switch (selector)
+	{
+		case -1: return 5.0f / 4.0f;
+		case -2: return 7.0f / 5.0f;
+		case -3: return 9.0f / 7.0f;
+		default: return 1.0f;
+	}
 }
 
 bool EECycleRateController::IsSampleUsable(const EECycleRateWindowSample& sample)
@@ -133,18 +161,19 @@ EECycleRateDecision EECycleRateController::GoToBaseline(State next_state)
 	return EECycleRateDecision::RestoreBaseline;
 }
 
-// A downshift that measurably bought nothing gives back one step, not the whole
-// underclock: any step below it was judged on its own two windows and passed, and
-// throwing those away would cost real time already proven to be there.
+// Gives back one step, not the whole underclock: earlier steps were each judged on
+// their own windows and passed.
 //
-// The inhibit that follows is deliberately not a state. It drains through Observe
-// and Cooldown alike, so the cooldown of this very upshift - or of a later one -
-// cannot shorten it, and headroom keeps working throughout, so the controller can
-// still climb back to the baseline while it runs.
+// The downshift inhibit that starts here is not a state. It drains through Observe
+// and Cooldown alike, so no cooldown can shorten it, and headroom still works while
+// it runs.
 EECycleRateDecision EECycleRateController::UndoIneffectiveStep()
 {
 	++m_ineffective_count;
-	m_downshift_inhibit_seconds = m_policy.ineffective_hold_seconds;
+	// Past the cap, no more steps down until the next lifecycle reset: the rate is not what holds this game.
+	m_downshift_inhibit_seconds = m_inhibit_factor > m_policy.backoff_cap ? std::numeric_limits<double>::infinity() :
+	                                                                        m_policy.ineffective_hold_seconds * m_inhibit_factor;
+	m_inhibit_factor *= 2;
 	ClearDwell();
 
 	if (m_effective >= m_baseline)
@@ -161,9 +190,8 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 {
 	const s8 baseline = ClampSelector(eligibility.baseline);
 
-	// Eligibility is the one thing that acts without a measurable window: whatever
-	// suspended the governor - hardcore mode, turbo, a cycle-skip setting, a pause -
-	// wants the player's configured rate back now, not two windows from now.
+	// Loss of eligibility (hardcore mode, turbo, a cycle-skip setting, a pause) acts
+	// without waiting for a measurable window: the configured rate is restored now.
 	if (!eligibility.enabled || !eligibility.eligible)
 	{
 		if (m_effective != m_baseline)
@@ -179,7 +207,6 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 
 	if (m_state == State::Disabled)
 	{
-		// First eligible window of a session, or the first after a suspension.
 		m_baseline = baseline;
 		m_effective = baseline;
 		ClearDwell();
@@ -189,9 +216,8 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 	}
 	else if (baseline != m_baseline)
 	{
-		// The configured rate moved underneath us - a settings apply, a game change.
-		// The old effective selector is a decision about a baseline that no longer
-		// exists, so it goes back and the evidence starts over.
+		// The configured rate changed (settings apply, game change). The effective
+		// selector was chosen for the old baseline, so restore and start over.
 		m_baseline = baseline;
 		if (m_effective != m_baseline)
 			return GoToBaseline(State::Warmup);
@@ -202,10 +228,17 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 		EnterWarmup();
 	}
 
-	// A window we could not measure is not evidence either way. It cannot move the
-	// selector, and it advances none of the clocks - not the warm-up, not the
-	// cooldown, not the downshift inhibit - but it does break a dwell run: two
-	// overloaded windows either side of a gap are not two consecutive ones.
+	if (eligibility.others_first)
+	{
+		ClearDwell();
+		ClearEffectiveness();
+		if (m_effective != m_baseline && !eligibility.trial_in_flight)
+			return GoToBaseline(State::Cooldown);
+	}
+
+	// An unmeasurable window is no evidence either way: it cannot move the selector
+	// and advances no clock (warm-up, cooldown, downshift inhibit), but it does break
+	// a dwell run, since windows either side of a gap are not consecutive.
 	if (!IsSampleUsable(sample))
 	{
 		ClearDwell();
@@ -214,14 +247,14 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 
 	m_last_p90 = sample.p90_active_ratio;
 
-	// The inhibit is read before it is drained, so the window that spends the last
-	// of it is still inhibited - the same rule the timed states use, where the
-	// window that fills the cooldown is consumed by it.
+	// Read before draining, so the window that spends the last of the inhibit is
+	// still inhibited, as the window that fills a cooldown is consumed by it.
 	const bool downshift_inhibited = m_downshift_inhibit_seconds > 0.0;
 	if (downshift_inhibited)
 		m_downshift_inhibit_seconds = std::max(0.0, m_downshift_inhibit_seconds - sample.target_seconds);
+	if (m_up_since >= 0.0)
+		m_up_since += sample.target_seconds;
 
-	// The timed states sit windows out entirely.
 	if (m_state != State::Observe)
 	{
 		double limit = 0.0;
@@ -244,8 +277,11 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 		return EECycleRateDecision::None;
 	}
 
-	// Did the last downshift buy anything? This runs before classification, so a
-	// step that did not help is undone rather than followed by another one.
+	if (eligibility.others_first)
+		return EECycleRateDecision::None;
+
+	// Runs before classification so an ineffective downshift is undone rather than
+	// followed by another one.
 	if (m_effectiveness_armed)
 	{
 		++m_effectiveness_seen;
@@ -262,46 +298,30 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 		}
 	}
 
-	// Four gates, and a downshift needs all four open together. Each of the last
-	// three is a way an earlier attempt at this feature went wrong: host load that
-	// was not deadline pressure, deadline pressure the EE thread did not cause, and
-	// a GS or VU1 bottleneck answered by slowing the EE down.
+	// A downshift needs all four gates open. The last three exclude host load that is
+	// not deadline pressure, pressure the EE thread did not cause, and a GS or VU1
+	// bottleneck that slowing the EE cannot fix.
 	const bool over_deadline = sample.p90_active_ratio >= m_policy.overload_p90;
 	const bool missing_frames = sample.late_ratio >= m_policy.overload_late;
 	const bool ee_is_the_cost = sample.own_time_ratio >= m_policy.min_own_time;
 	const bool not_blocked_elsewhere = sample.blocked_ratio <= m_policy.max_blocked;
-	const bool overload = over_deadline && missing_frames && ee_is_the_cost && not_blocked_elsewhere;
-	const bool headroom = sample.p90_active_ratio <= m_policy.headroom_p90 && sample.late_ratio <= 0.0f;
+	const bool slow = sample.speed_ratio <= 0.0f || sample.speed_ratio < m_policy.slow_speed;
+	const bool overload = over_deadline && missing_frames && ee_is_the_cost && not_blocked_elsewhere && slow;
+	// The step up must leave a margin once the EE does the step's extra work.
+	const bool headroom = sample.p90_active_ratio * UpshiftWorkRatio(m_effective) <= m_policy.upshift_p90 && sample.late_ratio <= 0.0f;
 
-	// An overloaded window during the inhibit is not counted against the downshift
-	// dwell - the last step already answered this classification and it did not
-	// work. It falls through to the decay path instead. Headroom is untouched, so
-	// the way back to the baseline stays open the whole time.
-	if (overload && !downshift_inhibited)
-	{
-		m_headroom_dwell = 0;
-		if (m_overload_dwell < m_policy.downshift_dwell)
-			++m_overload_dwell;
-	}
-	else if (headroom && !overload)
-	{
-		m_overload_dwell = 0;
-		if (m_headroom_dwell < m_policy.upshift_dwell)
-			++m_headroom_dwell;
-	}
-	else
-	{
-		// The deadband. Not evidence against the run, just a missing vote, so the
-		// counters decay instead of clearing - that is what stops a workload sitting
-		// on a threshold from alternating between the two decisions.
-		if (m_overload_dwell > 0)
-			--m_overload_dwell;
-		if (m_headroom_dwell > 0)
-			--m_headroom_dwell;
-	}
+	// Both runs must be unbroken: any other window starts the count again. An overloaded window during the inhibit
+	// does not count (the last step already answered it and did not help).
+	m_overload_dwell = (overload && !downshift_inhibited) ? m_overload_dwell + 1 : 0;
+	m_headroom_dwell = (headroom && !overload) ? m_headroom_dwell + 1 : 0;
 
 	if (m_overload_dwell >= m_policy.downshift_dwell && m_effective > GetFloor())
 	{
+		// A step up taken back: the next one waits longer.
+		// Past the cap, no more steps up until the next lifecycle reset: the game settles at this rate.
+		if (m_up_since >= 0.0 && m_up_since < m_policy.upshift_dwell * m_policy.window_seconds * m_upshift_factor * 2.0)
+			m_upshift_factor *= 2;
+		m_up_since = -1.0;
 		--m_effective;
 		++m_transitions;
 		ClearDwell();
@@ -316,8 +336,9 @@ EECycleRateDecision EECycleRateController::Update(const EECycleRateWindowSample&
 		return EECycleRateDecision::StepDown;
 	}
 
-	if (m_headroom_dwell >= m_policy.upshift_dwell && m_effective < m_baseline)
+	if (m_upshift_factor <= m_policy.backoff_cap && m_headroom_dwell >= m_policy.upshift_dwell * m_upshift_factor && m_effective < m_baseline)
 	{
+		m_up_since = 0.0;
 		++m_effective;
 		++m_transitions;
 		ClearDwell();

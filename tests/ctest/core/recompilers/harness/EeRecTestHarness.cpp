@@ -391,14 +391,14 @@ void EeRecTestHarness::SeedEntryState()
 
 void EeRecTestHarness::StepInterpUntilParkedOrTimeout()
 {
-	for (u32 i = 0; i < kMaxInstructions; ++i)
+	for (u32 i = 0; i < max_instructions_; ++i)
 	{
 		if (cpuRegs.pc == kParkingPc)
 			return;
 		intCpu.Step();
 	}
 	ADD_FAILURE() << "EeRecTestHarness exhausted instruction budget ("
-	              << kMaxInstructions << "); PC=0x" << std::hex << cpuRegs.pc
+	              << max_instructions_ << "); PC=0x" << std::hex << cpuRegs.pc
 	              << " never reached parking lot 0x" << kParkingPc;
 }
 
@@ -449,7 +449,7 @@ void EeRecTestHarness::Run(RunMode mode)
 	// EPC from the wrong pc convention. Mirror production for the JIT leg;
 	// the environment's default (&intCpu) is restored for the interp oracle.
 	Cpu = &recCpu;
-	recEeExecuteBlock(kCycleBudget, kParkingPc);
+	recEeExecuteBlock(cycle_budget_, kParkingPc);
 	Cpu = &intCpu;
 	if (capture_vu1_)
 		FireVif1Pass(/*jit=*/true);
@@ -568,7 +568,7 @@ void EeRecTestHarness::RunJitNoDiff(RunMode mode)
 
 	const ScopedEeFpcr fpcr_guard; // production FP environment — see Run()
 	Cpu = &recCpu; // active-provider invariant — see note in Run()
-	recEeExecuteBlock(kCycleBudget, kParkingPc);
+	recEeExecuteBlock(cycle_budget_, kParkingPc);
 	Cpu = &intCpu;
 	jit_snapshot_ = EeSnapshot::Capture(mem_windows_);
 	if (capture_vu0_)
@@ -619,6 +619,8 @@ u32 EeRecTestHarness::GetAccBitsInterp() const      { return interp_snapshot_.Ac
 u32 EeRecTestHarness::GetAccBitsJit   () const      { return jit_snapshot_.AccWord(); }
 u32 EeRecTestHarness::GetCp0Interp(u32 r) const     { return interp_snapshot_.regs.CP0.r[r]; }
 u32 EeRecTestHarness::GetCp0Jit   (u32 r) const     { return jit_snapshot_.regs.CP0.r[r]; }
+u64 EeRecTestHarness::GetCycleDeltaInterp() const   { return interp_snapshot_.regs.cycle - pre_snapshot_.regs.cycle; }
+u64 EeRecTestHarness::GetCycleDeltaJit   () const   { return jit_snapshot_.regs.cycle - pre_snapshot_.regs.cycle; }
 
 void EeRecTestHarness::ExpectGpr64(u32 reg_idx, u64 expected) const
 {
@@ -677,16 +679,12 @@ void EeRecTestHarness::EnableVu0Capture()
 
 	// The control registers at VI[24..31] (TPC/CMSAR0/FBRST/VPU_STAT/CMSAR1),
 	// the M-bit handshake flag, VU0's clock, and the interpreter's resume
-	// sentinels were historically left to inherit from the previous test.
-	// That inheritance is what produced the order-dependent EeVu0* failures
-	// under --gtest_shuffle: a VU-harness test leaves vuRegs[0] mid-program
-	// (VPU_STAT.0 set, a couple of pairs from its E-bit), and the next EE
-	// test's non-interlocked COP2 sync then diverges on the 16-cycle
-	// run-ahead floor — the JIT's floored grant drains the leftover program
-	// while the interp's exact-delta sync leaves it running. That divergence
-	// is by design (x86 parity); see ee_vu0_runahead_floor_tests.cpp, which
-	// pins it with deliberately constructed state. Reset to idle here; tests
-	// that want a running VU0 construct it explicitly after this call.
+	// sentinels were historically left to inherit from the previous test, which
+	// made EeVu0* results depend on test order under --gtest_shuffle: a
+	// VU-harness test leaves vuRegs[0] mid-program and the next EE test's COP2
+	// sync runs the leftover. Reset to idle here; tests that want a running
+	// VU0 construct it explicitly after this call
+	// (ee_vu0_noninterlocked_sync_tests.cpp).
 	for (int i = 24; i < 32; i++)
 		vu.VI[i].UL = 0;
 	vu.flags = 0;

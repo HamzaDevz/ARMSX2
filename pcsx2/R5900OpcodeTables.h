@@ -408,9 +408,6 @@ namespace R5900
 		// Textual name of the instruction.
 		const char Name[16];
 
-		// Number of cycles this instruction normally uses.
-		u8 cycles;
-
 		// Information about the opcode
 		u32 flags;
 

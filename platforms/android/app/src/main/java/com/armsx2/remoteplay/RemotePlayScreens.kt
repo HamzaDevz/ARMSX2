@@ -91,9 +91,8 @@ fun RemotePlayScreen(onBack: () -> Unit) {
     val localNetwork = rememberLocalNetworkAccess()
     var localNetworkRefused by remember { mutableStateOf(false) }
 
-    // Looking for hosts only when asked, and for a minute at most: browsing holds a Wi-Fi
-    // multicast lock and keeps the radio busier, which is battery nobody should pay by opening
-    // this screen.
+    // Scan only when asked, and for a minute at most: browsing holds a Wi-Fi multicast lock and
+    // keeps the radio busy, which costs battery.
     DisposableEffect(scanning) {
         if (!scanning) return@DisposableEffect onDispose {}
         val browser = HostBrowser(context) { hosts = it }
@@ -304,7 +303,6 @@ fun RemotePlayScreen(onBack: () -> Unit) {
                         SectionTitle(str("remoteplay.join.manual"))
                         if (localNetworkRefused) ErrorText(str("remoteplay.permission.join"))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            // Typed on the app's own keyboard with a controller, like the code above.
                             val typeAddress = {
                                 com.armsx2.ui.home.LibraryKeyboard.open(
                                     address,
@@ -379,13 +377,27 @@ private fun HostRow(host: RemotePlayHostInfo, onJoin: () -> Unit) {
 
 /** "192.168.1.20" or "192.168.1.20:38433". */
 private fun joinAddress(context: Context, text: String) {
-    val value = text.trim()
-    if (value.isEmpty()) return
-    val colon = value.lastIndexOf(':')
-    // A port out of range is no port: the address is tried on the usual one.
-    val port = if (colon > 0) value.substring(colon + 1).toIntOrNull()?.takeIf { it in 1..65535 } else null
-    val host = if (port != null) value.substring(0, colon) else value
+    val (host, port) = remotePlayAddress(text) ?: return
     RemotePlayViewerActivity.start(context, host, port ?: RemotePlayProtocol.PORT, host)
+}
+
+/**
+ * A typed address as host and port: "192.168.1.20", "192.168.1.20:38433", "[fe80::1]:38433", or a
+ * bare IPv6 address (its colons are its own, not a port's). A port out of range is no port: the
+ * address is tried on the usual one. Null for nothing typed.
+ */
+internal fun remotePlayAddress(text: String): Pair<String, Int?>? {
+    val value = text.trim()
+    if (value.isEmpty()) return null
+    fun port(s: String) = s.toIntOrNull()?.takeIf { it in 1..65535 }
+    if (value.startsWith("[") && value.contains(']')) {
+        val end = value.indexOf(']')
+        return value.substring(1, end) to port(value.substring(end + 1).removePrefix(":"))
+    }
+    if (value.count { it == ':' } != 1) return value to null
+    val colon = value.indexOf(':')
+    val p = port(value.substring(colon + 1))
+    return (if (p != null) value.substring(0, colon) else value) to p
 }
 
 /** Hosting, in the in-game menu's Friends overlay. */
@@ -599,8 +611,7 @@ private fun ErrorText(text: String) {
 /** A pasted code is long, so the field shows its start and keeps it on a few lines. */
 @Composable
 private fun CodeField(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier) {
-    // A placeholder, not a label: a label reserves room above the box, and the pad's highlight,
-    // which follows the field's bounds, then sat above the outline instead of on it.
+    // A placeholder, not a label, for the reason given at the address field above.
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -664,7 +675,7 @@ internal fun copyText(context: Context, text: String) {
     clipboard.setPrimaryClip(ClipData.newPlainText("ARMSX2", text))
     // Android 13 and later confirm a copy themselves.
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        Toast.makeText(context, I18n.get("remoteplay.code.copied"), Toast.LENGTH_SHORT).show()
+        com.armsx2.ui.ps2.ps2Toast(context, I18n.get("remoteplay.code.copied"), long = false)
     }
 }
 
@@ -682,6 +693,8 @@ internal fun clipboardText(context: Context): String? {
  */
 @Composable
 fun RemotePlayNoticeBanner() {
+    // PS2 Mode says it as one of its own notices.
+    if (com.armsx2.ui.ps2.ps2Showing()) return
     val notice by RemotePlayHost.notice
 
     // Keyed on the notice, so a second one during the first restarts the clock.

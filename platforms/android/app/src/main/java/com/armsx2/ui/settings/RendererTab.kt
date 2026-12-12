@@ -112,18 +112,15 @@ fun RendererTab(state: MutableState<Settings>) {
             // one, so the control lives with the driver rather than buried lower in the tab.
             ClearShaderCacheRow()
             SettingsDivider()
-            // GS Multi-threading (the GS front/back thread split), placed right under the
-            // renderer/driver picker. Off (0, the default) = single-threaded GS; on (any
-            // other value; written as 1, older builds wrote 3) = GS rendering on a second
-            // thread. Restart-required (in RestartOptionsAreEqual); native-lib snapshots the
-            // field across a live apply, so it only takes effect on the next game boot.
-            ToggleRow(
-                str("renderer.gsBackThread.label"),
-                s.display.gsBackThreadMode != 0,
-                description = str("renderer.gsBackThread.description"),
-                field = "gsBackThreadMode",
+            // GS multi-threading (the GS front/back thread split): Auto, On or Off.
+            SegmentedRow(
+                label = str("renderer.gsBackThread.label"),
+                options = threadChoiceOptions(),
+                selectedIndex = s.display.gsSplitChoice,
+                description = str("renderer.gsSplit.description"),
+                field = "gsSplitChoice",
             ) {
-                apply(s.copy(display = s.display.copy(gsBackThreadMode = if (it) 1 else 0)))
+                apply(s.copy(display = s.display.copy(gsSplitChoice = it)))
             }
             SettingsDivider()
             // A value that matches no preset is a CUSTOM one (set below, per-game, or from an INI).
@@ -277,6 +274,19 @@ fun RendererTab(state: MutableState<Settings>) {
                     field = "customAspectRatio",
                 )
             }
+            // Vertical Stretch: with integer scaling and a wide ratio, fills the height the
+            // whole-number scale leaves, keeping the sharp scaling.
+            IntSliderRow(
+                label = str("renderer.stretchY.label"),
+                value = s.output.stretchY.coerceIn(10, 300),
+                min = 10,
+                max = 300,
+                description = str("renderer.stretchY.description"),
+                valueFormatter = { "$it%" },
+                onReset = if (s.output.stretchY != 100) { { apply(s.copy(output = s.output.copy(stretchY = 100))) } } else null,
+                onChange = { apply(s.copy(output = s.output.copy(stretchY = it))) },
+                field = "stretchY",
+            )
             SettingsDivider()
             // FMV Aspect Ratio override — applies only during FMVs/cutscenes; "Off" keeps
             // the aspect above. Handy for games that render FMVs at a different ratio.
@@ -332,6 +342,51 @@ fun RendererTab(state: MutableState<Settings>) {
                 onChange = { apply(s.copy(output = s.output.copy(landscapeRenderTop = it == 1))) },
                 field = "landscapeRenderTop",
             )
+            SettingsDivider()
+            // Side-by-side VR for phone headsets: the game drawn once in each half of the screen.
+            // Live via NativeApp.setSideBySideVR (through applyTo). The sliders only move the two
+            // pictures, so they show only while it is on.
+            ToggleRow(
+                str("renderer.vr.label"),
+                s.output.vrSideBySide,
+                description = str("renderer.vr.description"),
+                field = "vrSideBySide",
+            ) {
+                apply(s.copy(output = s.output.copy(vrSideBySide = it)))
+            }
+            if (s.output.vrSideBySide) {
+                IntSliderRow(
+                    label = str("renderer.vr.size"),
+                    value = s.output.vrSize,
+                    min = 30,
+                    max = 100,
+                    description = str("renderer.vr.size.description"),
+                    valueFormatter = { "${it}%" },
+                    onReset = { apply(s.copy(output = s.output.copy(vrSize = 80))) },
+                    field = "vrSize",
+                    onChange = { apply(s.copy(output = s.output.copy(vrSize = it))) },
+                )
+                IntSliderRow(
+                    label = str("renderer.vr.distance"),
+                    value = s.output.vrDistance,
+                    min = -100,
+                    max = 100,
+                    description = str("renderer.vr.distance.description"),
+                    onReset = { apply(s.copy(output = s.output.copy(vrDistance = 0))) },
+                    field = "vrDistance",
+                    onChange = { apply(s.copy(output = s.output.copy(vrDistance = it))) },
+                )
+                IntSliderRow(
+                    label = str("renderer.vr.height"),
+                    value = s.output.vrHeight,
+                    min = -100,
+                    max = 100,
+                    description = str("renderer.vr.height.description"),
+                    onReset = { apply(s.copy(output = s.output.copy(vrHeight = 0))) },
+                    field = "vrHeight",
+                    onChange = { apply(s.copy(output = s.output.copy(vrHeight = it))) },
+                )
+            }
             SettingsDivider()
             // Auto Progressive Scan — holds Triangle+Cross through boot, the combo some titles
             // probe to offer 480p progressive. Takes effect on the next boot (it is a boot-time
@@ -572,6 +627,8 @@ fun RendererTab(state: MutableState<Settings>) {
                 onEnabledChange = { apply(s.copy(graphics = s.graphics.copy(shaderChainEnabled = it))) },
                 onPresetChange = { apply(s.copy(graphics = s.graphics.copy(shaderChainPreset = it))) },
                 onParamsChange = { apply(s.copy(graphics = s.graphics.copy(shaderChainParams = it))) },
+                scale = s.graphics.shaderChainScale,
+                onScaleChange = { apply(s.copy(graphics = s.graphics.copy(shaderChainScale = it))) },
             )
             SettingsDivider()
             // Where the presets above come from. Not a setting — it only puts files in
@@ -583,7 +640,7 @@ fun RendererTab(state: MutableState<Settings>) {
         // Its OWN section, not a row at the bottom of Display Effects: buried under the whole
         // shader manager inside a collapsed section, nobody could find it.
         CollapsibleSection(str("renderer.section.overlayArt")) {
-            OverlayArtSection()
+            OverlayArtSection(s) { apply(it) }
         }
         SettingsDivider()
         CollapsibleSection(str("renderer.section.blendingAdvanced")) {
@@ -733,7 +790,7 @@ private fun TextureManagerRow() {
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(rowAura())
-            .controllerFocusable("renderer.textureManager", RoundedCornerShape(16.dp), onConfirm = open)
+            .controllerFocusable("renderer.textureManager", RoundedCornerShape(16.dp), onConfirm = open, ps2Label = str("renderer.section.texturePacks"))
             .clickable(onClick = open)
             .padding(horizontal = 6.dp, vertical = 5.dp),
         contentAlignment = Alignment.CenterStart,
@@ -767,7 +824,7 @@ private fun TexturePackImportRow() {
     fun runImport(doCopy: (String) -> Int) {
         val serial = activeTextureSerial()
         if (serial == null) {
-            Toast.makeText(context, I18n.get("renderer.import.bootGameFirst"), Toast.LENGTH_LONG).show()
+            com.armsx2.ui.ps2.ps2Toast(context, I18n.get("renderer.import.bootGameFirst"), long = true)
             return
         }
         scope.launch(Dispatchers.IO) {
@@ -778,7 +835,7 @@ private fun TexturePackImportRow() {
                 else
                     I18n.get("renderer.import.failed")
                 status.value = msg
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                com.armsx2.ui.ps2.ps2Toast(context, msg, long = true)
             }
         }
     }
@@ -819,7 +876,6 @@ private fun TexturePackImportRow() {
                 )
             }
         }
-        // .zip / .tar.zst import — extracts the archive into the same per-game replacements folder.
         Box(
             Modifier
                 .fillMaxWidth()
@@ -847,184 +903,27 @@ private fun TexturePackImportRow() {
 }
 
 /**
- * RetroArch overlay artwork (bezel / border): import a pack, pick one, set its opacity.
+ * RetroArch overlay artwork (bezel / border): get a pack, pick one, set its opacity.
  *
  * Separate from the shader chain on purpose — an RA overlay is just an image, so it composites
  * for free and can be layered WITH a shader preset, which is what was asked for. Only the image
  * half of the .cfg is used; ARMSX2 has its own touch layout, so the format's input hitboxes are
  * deliberately ignored rather than fighting it.
+ *
+ * Which overlay and how strongly are settings, [s] saved through [apply]: global, or a game's own
+ * when the screen edits a game's settings, as the shader chain is.
  */
 @Composable
-private fun OverlayArtSection() {
-    val context = LocalContext.current
-    val refresh = remember { mutableStateOf(0) }
-    val entries = remember(refresh.value) { com.armsx2.OverlayRepo.list(context) }
-    // Result of the last import, so it can never be silent — a .cfg whose image didn't come with
-    // it used to look identical to a successful import (nothing appeared, nothing was said).
-    val status = remember { mutableStateOf("") }
-    // MULTI-select, so a .cfg CAN be imported as a file: pick the cfg and its image(s) together in
-    // one go. A single-document pick can't reach the cfg's siblings, which is why importing a lone
-    // cfg silently produced nothing — but the fix for that is letting you select them both, not
-    // forcing everyone to use a folder picker.
-    val importer = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (!uris.isNullOrEmpty()) {
-            var total = 0
-            var sawCfg = false
-            var sawImage = false
-            uris.forEach { uri ->
-                val name = runCatching {
-                    context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                        val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                        if (i >= 0 && c.moveToFirst()) c.getString(i) else null
-                    }
-                }.getOrNull()
-                if (name?.endsWith(".cfg", true) == true) sawCfg = true
-                if (name?.substringAfterLast('.', "")?.lowercase() in setOf("png", "jpg", "jpeg", "webp")) sawImage = true
-                total += com.armsx2.OverlayRepo.importFrom(context, uri, name)
-            }
-            refresh.value++
-            status.value = when {
-                total <= 0 -> I18n.get("renderer.overlayArt.importFailed")
-                // A cfg with no artwork alongside it still can't resolve — say so rather than
-                // leaving the list looking unchanged.
-                sawCfg && !sawImage -> I18n.get("renderer.overlayArt.importCfgAlone")
-                else -> I18n.get("renderer.overlayArt.imported").format(total)
-            }
-        }
-    }
-    val folderImporter = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
-    ) { uri ->
-        if (uri != null) {
-            val n = com.armsx2.OverlayRepo.importTree(context, uri)
-            refresh.value++
-            status.value = if (n > 0) I18n.get("renderer.overlayArt.imported").format(n)
-            else I18n.get("renderer.overlayArt.importFailed")
-        }
-    }
-
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(rowAura())
-            .controllerFocusable("renderer.overlayArt.import", RoundedCornerShape(16.dp),
-                onConfirm = { importer.launch(arrayOf("application/zip", "image/*", "*/*")) })
-            .clickable { importer.launch(arrayOf("application/zip", "image/*", "*/*")) }
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            str("renderer.overlayArt.import"),
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-    // ---- Download instead of import ----------------------------------------------------------
-    // Importing by hand is genuinely fiddly (a .cfg is useless without the image it references),
-    // so the primary path is now a browse-and-tap list from libretro's own overlay collection.
-    // The file/folder importers stay for people bringing their own packs.
-    val scope = rememberCoroutineScope()
-    val catalog = remember { mutableStateOf<List<com.armsx2.OverlayRepo.CatalogEntry>>(emptyList()) }
-    val catalogBusy = remember { mutableStateOf(false) }
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(rowAura())
-            .controllerFocusable("renderer.overlayArt.browse", RoundedCornerShape(16.dp), onConfirm = {
-                if (!catalogBusy.value) {
-                    catalogBusy.value = true
-                    scope.launch {
-                        val list = withContext(Dispatchers.IO) { com.armsx2.OverlayRepo.fetchCatalog() }
-                        catalog.value = list
-                        catalogBusy.value = false
-                        if (list.isEmpty()) status.value = I18n.get("renderer.overlayArt.browseFailed")
-                    }
-                }
-            })
-            .clickable {
-                if (!catalogBusy.value) {
-                    catalogBusy.value = true
-                    scope.launch {
-                        val list = withContext(Dispatchers.IO) { com.armsx2.OverlayRepo.fetchCatalog() }
-                        catalog.value = list
-                        catalogBusy.value = false
-                        if (list.isEmpty()) status.value = I18n.get("renderer.overlayArt.browseFailed")
-                    }
-                }
-            }
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            if (catalogBusy.value) str("renderer.overlayArt.browsing") else str("renderer.overlayArt.browse"),
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-    catalog.value.forEach { entry ->
-        val download = {
-            scope.launch {
-                status.value = I18n.get("renderer.overlayArt.downloading").format(entry.name)
-                val n = withContext(Dispatchers.IO) {
-                    com.armsx2.OverlayRepo.downloadFromCatalog(context, entry)
-                }
-                refresh.value++
-                status.value = if (n > 0) I18n.get("renderer.overlayArt.downloaded").format(entry.name)
-                else I18n.get("renderer.overlayArt.importFailed")
-            }
-            Unit
-        }
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .controllerFocusable("renderer.overlayArt.dl.${entry.path}", RoundedCornerShape(12.dp), onConfirm = download)
-                .clickable { download() }
-                .padding(horizontal = 8.dp, vertical = 7.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Text("⤓  ${entry.name}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
-        }
-    }
-    // Folder import — the one that works for a RetroArch .cfg, because only a tree URI can bring
-    // the artwork the cfg points at along with it.
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(rowAura())
-            .controllerFocusable("renderer.overlayArt.importFolder", RoundedCornerShape(16.dp),
-                onConfirm = { folderImporter.launch(null) })
-            .clickable { folderImporter.launch(null) }
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            str("renderer.overlayArt.importFolder"),
-            color = MaterialTheme.colorScheme.onSurface,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
-    if (status.value.isNotBlank()) {
-        Text(
-            status.value,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 13.sp,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-        )
-    }
+private fun OverlayArtSection(s: Settings, apply: (Settings) -> Unit) {
+    val get = com.armsx2.ui.common.rememberOverlayGet()
+    val entries = remember(get.refresh.intValue) { get.entries() }
+    val ps2 = com.armsx2.ui.ps2.LocalPs2Collector.current
+    if (ps2 != null) com.armsx2.ui.common.Ps2OverlayGetItems(get, ps2)
+    else OverlayGetRows(get)
     SettingsDivider()
     // "None" first so turning it off is always one tap away, even with a long pack list.
     val options = listOf(str("renderer.overlayArt.none")) + entries.map { it.name }
-    val selected = entries.indexOfFirst { it.imagePath == com.armsx2.OverlayRepo.activePath.value }
+    val selected = entries.indexOfFirst { it.imagePath == s.graphics.overlayArt }
         .let { if (it >= 0) it + 1 else 0 }
     SegmentedGridRow(
         label = str("renderer.overlayArt.label"),
@@ -1032,23 +931,73 @@ private fun OverlayArtSection() {
         selectedIndex = selected,
         columns = 2,
         description = str("renderer.overlayArt.description"),
+        field = "overlayArt",
         onChange = { idx ->
-            com.armsx2.OverlayRepo.setActive(
-                if (idx == 0) "" else entries.getOrNull(idx - 1)?.imagePath.orEmpty(),
-            )
+            val path = if (idx == 0) "" else entries.getOrNull(idx - 1)?.imagePath.orEmpty()
+            apply(s.copy(graphics = s.graphics.copy(overlayArt = path)))
         },
     )
-    if (com.armsx2.OverlayRepo.activePath.value.isNotBlank()) {
+    if (s.graphics.overlayArt.isNotBlank()) {
         SettingsDivider()
         IntSliderRow(
             label = str("renderer.overlayArt.opacity"),
-            value = (com.armsx2.OverlayRepo.opacity.floatValue * 100f).roundToInt(),
+            value = s.graphics.overlayOpacity.coerceIn(5, 100),
             min = 5,
             max = 100,
             description = str("renderer.overlayArt.opacity.description"),
             valueFormatter = { "$it%" },
-            onReset = { com.armsx2.OverlayRepo.setOpacity(1f) },
-            onChange = { com.armsx2.OverlayRepo.setOpacity(it / 100f) },
+            field = "overlayOpacity",
+            onReset = { apply(s.copy(graphics = s.graphics.copy(overlayOpacity = 100))) },
+            onChange = { apply(s.copy(graphics = s.graphics.copy(overlayOpacity = it))) },
+        )
+    }
+}
+
+/**
+ * Browse libretro's overlays, import files and import a folder, as Settings rows; the quick menu's
+ * Graphics page shows them too, in its Get overlays card. Importing by hand is fiddly (a .cfg is
+ * useless without the image it references), so browsing libretro's own collection comes first.
+ */
+@Composable
+internal fun OverlayGetRows(get: com.armsx2.ui.common.OverlayGet) {
+    @Composable
+    fun action(id: String, label: String, onClick: () -> Unit) = Box(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(rowAura())
+            .controllerFocusable(id, RoundedCornerShape(16.dp), onConfirm = onClick)
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(label, color = MaterialTheme.colorScheme.onSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+    action("renderer.overlayArt.browse", if (get.fetching.value) str("renderer.overlayArt.browsing") else str("renderer.overlayArt.browse")) { get.browse() }
+    get.catalog.value.orEmpty().forEach { entry ->
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .controllerFocusable("renderer.overlayArt.dl.${entry.path}", RoundedCornerShape(12.dp), onConfirm = { get.download(entry) })
+                .clickable { get.download(entry) }
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text("\u2913  ${entry.name}", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+        }
+    }
+    action("renderer.overlayArt.import", str("renderer.overlayArt.import")) { get.importFiles() }
+    // Folder import: the one that works for a RetroArch .cfg, because only a tree URI can bring
+    // the artwork the cfg points at along with it.
+    action("renderer.overlayArt.importFolder", str("renderer.overlayArt.importFolder")) { get.importFolder() }
+    if (get.status.value.isNotBlank()) {
+        Text(
+            get.status.value,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
         )
     }
 }
@@ -1066,7 +1015,7 @@ private fun ClearShaderCacheRow() {
                 // A running renderer holds the caches open and would write its pipelines back after
                 // the files were deleted, so the clear waits until the game is shut down.
                 if (MainActivityRuntime.eState.value != com.armsx2.EmuState.STOPPED) {
-                    Toast.makeText(context, I18n.get("renderer.clearShaderCache.stopGameFirst"), Toast.LENGTH_LONG).show()
+                    com.armsx2.ui.ps2.ps2Toast(context, I18n.get("renderer.clearShaderCache.stopGameFirst"), long = true)
                     return@clickable
                 }
                 val n = clearShaderCache(File(MainActivityRuntime.assetCopyRoot(context), "cache"))
@@ -1074,7 +1023,7 @@ private fun ClearShaderCacheRow() {
                     "Cleared $n shader-cache file${if (n == 1) "" else "s"}. Restart the game to rebuild."
                 else
                     I18n.get("renderer.clearShaderCache.alreadyEmpty")
-                Toast.makeText(context, status.value, Toast.LENGTH_SHORT).show()
+                com.armsx2.ui.ps2.ps2Toast(context, status.value, long = false)
             }
             .padding(horizontal = 6.dp, vertical = 5.dp),
         contentAlignment = Alignment.CenterStart,
@@ -1100,9 +1049,10 @@ private fun ClearShaderCacheRow() {
 }
 
 /** Delete the on-disk compiled shader/pipeline caches: every renderer's files, their debug
- *  variants, the per-game pipeline key lists, the frame-generation SPIR-V and any temporary file a
- *  killed write left behind. They rebuild on the next renderer init. Same set as the core's
- *  GSCacheFile::DeleteAll. Returns how many files were removed. */
+ *  variants, the per-game shader packs (gs_packs/), the pipeline key lists of older builds, the
+ *  frame-generation SPIR-V and any temporary file a killed write left behind. They rebuild on the
+ *  next renderer init. Same set as the core's GSCacheFile::DeleteAll. Returns how many files were
+ *  removed. */
 private fun clearShaderCache(cacheDir: File): Int {
     val prefixes = listOf("vulkan_shaders", "vulkan_pipelines", "gl_programs", "lsfg_spirv")
     var removed = 0
@@ -1110,8 +1060,14 @@ private fun clearShaderCache(cacheDir: File): Int {
         if (f.isFile && prefixes.any { f.name.startsWith(it) } && runCatching { f.delete() }.getOrDefault(false))
             removed++
     }
-    File(cacheDir, "vulkan_pipeline_keys").listFiles()?.forEach { f ->
-        if (runCatching { f.delete() }.getOrDefault(false)) removed++
+    for (dir in listOf("vulkan_pipeline_keys", "gs_packs")) {
+        File(cacheDir, dir).walkBottomUp().forEach { f ->
+            if (f.isFile) {
+                if (runCatching { f.delete() }.getOrDefault(false)) removed++
+            } else {
+                runCatching { f.delete() }
+            }
+        }
     }
     return removed
 }
@@ -1126,10 +1082,13 @@ private fun GsDumpCaptureRow() {
             .background(rowAura())
             .clickable {
                 if (MainActivityRuntime.eState.value == com.armsx2.EmuState.STOPPED) {
-                    Toast.makeText(context, I18n.get("renderer.gsDump.startGameFirst"), Toast.LENGTH_LONG).show()
+                    com.armsx2.ui.ps2.ps2Toast(context, I18n.get("renderer.gsDump.startGameFirst"), long = true)
                 } else {
-                    runCatching { NativeApp.captureGsDump(1) }
-                    Toast.makeText(context, I18n.get("renderer.gsDump.queued"), Toast.LENGTH_LONG).show()
+                    // The same choice as the pause menu's: keep the dump, or send it with a report.
+                    com.armsx2.ui.bugreport.askGsDumpChoice {
+                        runCatching { NativeApp.captureGsDump(1) }
+                        com.armsx2.ui.ps2.ps2Toast(context, I18n.get("renderer.gsDump.queued"), long = true)
+                    }
                 }
             }
             .padding(horizontal = 6.dp, vertical = 5.dp),
@@ -1164,7 +1123,7 @@ private fun activeTextureSerial(): String? {
 }
 
 private fun importTexturePack(context: Context, uri: Uri, serial: String): Int {
-    val root = DocumentFile.fromTreeUri(context, uri) ?: return -1
+    val root = com.armsx2.ui.common.treeDocument(context, uri) ?: return -1
     val source = root.findFile("replacements")?.takeIf { it.isDirectory } ?: root
     val dest = File(MainActivityRuntime.assetCopyRoot(context), "textures/$serial/replacements")
     if (!dest.exists() && !dest.mkdirs())

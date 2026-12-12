@@ -114,9 +114,13 @@ object ControllerMappings {
     private fun scopedKey(baseKey: String, serial: String?) =
         if (serial.isNullOrEmpty()) baseKey else gameKey(serial, baseKey)
 
-    /** Serial of the running game whose overrides apply at RUNTIME (input
-     *  dispatch), or null in menus so use falls back to global. */
-    private fun runtimeSerial(): String? = MainActivityRuntime.currentGame.value?.serial?.takeIf { it.isNotEmpty() }
+    /** Key of the running game whose overrides apply at RUNTIME (input
+     *  dispatch), or null in menus so use falls back to global. It is the game's
+     *  settingsKey, the same key the Pad tab writes under and the boot path resolves
+     *  every other per-game setting by: the serial for discs, the filename stem for
+     *  serial-less games. Reading the bare serial here dropped a serial-less game's
+     *  own mapping back to the global one in game. */
+    private fun runtimeSerial(): String? = MainActivityRuntime.currentGame.value?.settingsKey
 
     /** Read an int pref: per-game override (for the active game) first, else global. */
     private fun resolveInt(baseKey: String, default: Int): Int {
@@ -246,6 +250,10 @@ object ControllerMappings {
     fun setDpadAsLeftStick(on: Boolean, serial: String? = null) {
         MainActivityRuntime.prefs.edit { putBoolean(scopedKey(KEY_DPAD_AS_LSTICK, serial), on) }
         invalidateRuntimeCaches()
+    }
+    fun setDpadAsLeftStickForRunningGame(on: Boolean) {
+        val serial = runtimeSerial()?.takeIf { MainActivityRuntime.prefs.contains(gameKey(it, KEY_DPAD_AS_LSTICK)) }
+        setDpadAsLeftStick(on, serial)
     }
 
     // ---- Analog stick response shaping (physical sticks → PS2 analog) ----
@@ -417,7 +425,7 @@ object ControllerMappings {
      *
      * Only a DEFAULT. An explicit choice in the Pad tab is stored and always wins.
      */
-    private fun handheldWithBuiltInPad(): Boolean {
+    fun handheldWithBuiltInPad(): Boolean {
         val vendor = (android.os.Build.MANUFACTURER ?: "").lowercase()
         val brand = (android.os.Build.BRAND ?: "").lowercase()
         val model = (android.os.Build.MODEL ?: "").lowercase()
@@ -426,6 +434,11 @@ object ControllerMappings {
         // manufacturer like "dayna", and a false positive on a phone reintroduces #433.
         if (vendor == "ayn" || vendor == "gpd" || brand == "ayn" || brand == "gpd")
             return true
+
+        // Anbernic's Qualcomm handhelds put the SoC vendor in manufacturer and brand (the RG 55G1
+        // reports QUALCOMM / qti), so only the model names them: "RG 55G1", "RG 477V". Anchored
+        // at the start, with the space, so nothing merely containing "rg" matches.
+        if (model.startsWith("rg ")) return true
 
         // Distinctive enough to match anywhere in vendor, brand or model. Model matters
         // because these handhelds often report the SoC vendor as the brand: the Odin 3 says
@@ -958,18 +971,11 @@ object ControllerMappings {
     }
 
     // ---- Analog-trigger pressure (L2/R2, per player) ----------------------
-    // The PS2's L2/R2 are PRESSURE-sensitive (0-255) and the axis path has always sent a
-    // proportional value, so on most pads analog triggers already work. What breaks them is a
-    // pad that reports a trigger BOTH ways: the axis ramps 0..1 while the driver ALSO
-    // synthesises a KEYCODE_BUTTON_L2/R2 key event partway through the pull, and that key event
-    // writes a FULL press over the axis value — a half-pulled trigger snaps to 100% (Odin 2 Portal).
+    // The PS2's L2/R2 are PRESSURE-sensitive (0-255) and the axis path sends the proportional
+    // travel. On a pad that reports a trigger both as an axis and as a key, the key is dropped
+    // whatever this option says (MainActivityRuntime.dispatchGameplayKey, TriggerAxisKeys).
     //
-    // OFF (the DEFAULT) is byte-for-byte today's behaviour: proportional value sent, key event
-    // untouched, no curve. Pads that never had the collision are therefore completely
-    // unaffected by this setting existing — the opt-in convention the rest of this file follows.
-    // ON makes the trigger AXIS the sole owner of that button's pad state: the digital key event
-    // is dropped (only on pads that actually have an axis to fall back on) and the response
-    // curve below applies.
+    // ON applies the response curve below to that travel. OFF (the default) sends it linear.
     //
     // Keyed by the PHYSICAL side, not the PS2 target: it describes how this pad reports its
     // trigger, which does not change when the row is remapped. The L2 row is the left trigger,
@@ -1191,16 +1197,27 @@ object ControllerMappings {
         // no spare button has nothing to give it; bound to a two-button combo, this one costs no
         // button at all. Appended last for the persisted-by-ordinal reason above.
         PRESSURE_MOD_TOGGLE("pad.pressuremodtoggle.keycode", "Pressure Modifier (toggle)"),
+        // Close Game and Close Game & Quit without their question, for players who want to leave
+        // at once. The two above keep asking: a stray press of a button bound to one (a child's
+        // Back) would lose unsaved progress. Appended last for the persisted-by-ordinal reason above.
+        CLOSE_GAME_NOW("pad.closegamenow.keycode", "Close Game (no confirm)"),
+        QUIT_APP_NOW("pad.quitappnow.keycode", "Close Game & Quit (no confirm)"),
     }
 
     /**
      * The hotkeys in the order the screens list them. The enum's order is persisted (ordinals,
      * append only), so a later addition lands at the end even when it belongs beside an older
-     * one: the Pressure Modifier toggle sat far below the hold binding it pairs with.
+     * one: the Pressure Modifier toggle beside the hold binding, each no-confirm close beside the
+     * close that asks.
      */
     val hotkeysInDisplayOrder: List<SysHotkey> by lazy {
-        val out = SysHotkey.entries.filter { it != SysHotkey.PRESSURE_MOD_TOGGLE }.toMutableList()
-        out.add(out.indexOf(SysHotkey.PRESSURE_MOD) + 1, SysHotkey.PRESSURE_MOD_TOGGLE)
+        val placed = listOf(
+            SysHotkey.PRESSURE_MOD to SysHotkey.PRESSURE_MOD_TOGGLE,
+            SysHotkey.CLOSE_GAME to SysHotkey.CLOSE_GAME_NOW,
+            SysHotkey.QUIT_APP to SysHotkey.QUIT_APP_NOW,
+        )
+        val out = SysHotkey.entries.filter { hk -> placed.none { it.second == hk } }.toMutableList()
+        for ((after, hk) in placed) out.add(out.indexOf(after) + 1, hk)
         out
     }
 

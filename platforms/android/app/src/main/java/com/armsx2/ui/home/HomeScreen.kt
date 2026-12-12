@@ -132,6 +132,9 @@ import com.armsx2.ui.common.StatusChip
 import com.armsx2.ui.settings.controllerFocusable
 import kotlin.math.abs
 
+/** How far the bottom toolbar (and the search pinned above it) stands off the bottom edge. */
+private val BottomBarLift = 12.dp
+
 private val LocalCustomCoverMap = staticCompositionLocalOf<Map<String, java.io.File>> { emptyMap() }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -280,32 +283,32 @@ fun HomeScreen(
         // (behind the gesture bar) so it never leaves an exposed strip at the bottom —
         // that strip was the "blue bar" in landscape.
         backgroundLayer = {
-            // Nothing of the library shows behind the screensaver, whose scrim is opaque from its
-            // first frame, so the backdrop stops while it is up: every frame the wave, Flurry or a GIF
-            // drew there still had the whole screen composited again, for nobody.
+            // The screensaver's scrim is opaque from its first frame, so the backdrop stops while it
+            // is up: the wave, Flurry or a GIF would otherwise redraw behind it every frame.
             if (!LibraryScreensaver.showing.value) {
                 val libraryBg = LibraryBackground.uri.value
                 if (libraryBg == null) {
-                    // Default: the live PS3-XMB wave (XmbGlView — a GLES3 port of linkev's
-                    // grid-displacement mesh, matching iOS). When GL can't init — older Mali without
-                    // float-texture filtering, or any EGL failure — we fall back to LibraryWaveBackground,
-                    // a procedural PPSSPP-style animated background drawn on the hardware 2D Canvas (no
-                    // GLES3, runs anywhere) that reads the SAME colour prefs as the GL wave, so Mali users
-                    // finally get an animated, recolourable backdrop instead of the old fixed GIF. The
-                    // bundled still is the cheap floor shown during GL startup (and, once the wave is up,
-                    // sits hidden behind it). Custom backgrounds below override all of this.
-                    if (LibraryBackground.flurry.value) {
-                        // Flurry, in the same shell as the XMB wave: if GL cannot come up we fall back
-                        // to the 2D backdrop rather than leaving a hole, exactly as XmbGlView does.
+                    // Default: the live PS3-XMB wave (XmbGlView, a GLES3 port of linkev's
+                    // grid-displacement mesh, matching iOS). When GL can't init (older Mali without
+                    // float-texture filtering, or any EGL failure), fall back to LibraryWaveBackground,
+                    // a procedural PPSSPP-style animated background on the hardware 2D Canvas (no
+                    // GLES3) that reads the same colour prefs as the GL wave. The bundled still is the
+                    // placeholder shown during GL startup and sits hidden behind the wave once it is up.
+                    // Custom backgrounds below override all of this.
+                    if (LibraryBackground.solid.value) {
+                        // One plain colour, nothing moving (issue #1094).
+                        LibrarySolidBackground(Modifier.fillMaxSize())
+                    } else if (LibraryBackground.flurry.value) {
+                        // Flurry falls back to the 2D backdrop when GL cannot come up, as XmbGlView does.
                         var flurryGl by remember { mutableStateOf<Boolean?>(null) }
                         if (flurryGl == false) {
                             LibraryWaveBackground(Modifier.fillMaxSize())
                         } else {
                             AndroidView(
                                 factory = {
-                                    // currentSpec() resolves which saver AND resolves a "random"
-                                    // preset to a concrete one — read once here, at view creation,
-                                    // so random means once per library open and not once per frame.
+                                    // currentSpec() resolves which saver, and a "random" preset to a
+                                    // concrete one. Read once here at view creation, so random means
+                                    // once per library open, not once per frame.
                                     SaverGlView(it, LibraryBackground.currentSpec()).apply {
                                         onGlStatus = { ok -> flurryGl = ok }
                                     }
@@ -317,8 +320,8 @@ fun HomeScreen(
                             )
                         }
                     } else if (LibraryBackground.animated2D.value) {
-                        // User opted into the lightweight 2D animated wave everywhere (#Luminz) — the same
-                        // backdrop GL-fail devices get; skip the GLES3 XmbGlView entirely.
+                        // The user chose the lightweight 2D animated wave everywhere: the same
+                        // backdrop GL-fail devices get, skipping the GLES3 XmbGlView.
                         LibraryWaveBackground(Modifier.fillMaxSize())
                     } else {
                         var xmbGlState by remember { mutableStateOf<Boolean?>(null) } // null=starting, true=up, false=failed
@@ -347,10 +350,8 @@ fun HomeScreen(
                     )
                 }
                 // Scrim so covers and text stay readable over the backdrop. A user-picked image can
-                // be any brightness, so it gets the full dark scrim. The XMB is our own controlled
-                // backdrop (dark at the top where the content sits) and a heavy scrim just muddied
-                // its blue into navy — so it gets only a whisper of dimming, letting the vivid blue
-                // read through.
+                // be any brightness, so it gets the full dark scrim; the XMB is dark where the content
+                // sits, so it gets only a light one.
                 val scrimTop = if (libraryBg == null) 0.06f else 0.55f
                 val scrimBottom = if (libraryBg == null) 0.20f else 0.80f
                 Box(
@@ -430,6 +431,9 @@ fun HomeScreen(
             // so normal browsing never followed the selector.)
             val allGamesHeaderShown = shownRecents.isNotEmpty() &&
                 state.initialized && state.visibleGames.isNotEmpty()
+            // The cover the pad is on, or none under touch: the index is 0 from the start, so the
+            // first cover wore the highlight whether or not a controller was ever used.
+            val gridSelected = if (com.armsx2.ui.common.PadInput.active.value) state.selectedIndex else -1
             LaunchedEffect(state.selectedIndex, state.visibleGames.size, state.layout, HomeInputController.zone.value) {
                 if (HomeInputController.zone.value != HomeZone.Grid) return@LaunchedEffect
                 // Don't follow (and thus don't scroll away from the top) until the user
@@ -483,7 +487,9 @@ fun HomeScreen(
                         { overflowMenu = true },
                     ),
                 )
-                val tb = HomeInputController.zone.value == HomeZone.Toolbar
+                // Highlights only while the pad drives the library: under touch the zones and the
+                // grid's index still exist (0 from the start), but nobody chose them.
+                val tb = HomeInputController.zone.value == HomeZone.Toolbar && com.armsx2.ui.common.PadInput.active.value
                 val tbi = HomeInputController.toolbarIndex.intValue
                 ArmsTopBar(
                     title = str("games.section.library"),
@@ -602,6 +608,20 @@ fun HomeScreen(
                     bottomEdge = bottomEdge,
                 )
             }
+            val librarySearch: @Composable (Modifier) -> Unit = { modifier ->
+                SearchField(
+                    value = state.query,
+                    onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
+                    placeholder = searchPlaceholder,
+                    modifier = modifier,
+                    selected = HomeInputController.zone.value == HomeZone.Search && com.armsx2.ui.common.PadInput.active.value,
+                    onClear = if (state.query.isNotEmpty()) { { viewModel.setQuery("") } } else null,
+                )
+            }
+            // With the toolbar at the bottom, the search field sits just above it instead of
+            // scrolling away with the top of the grid, and the pair stands a little off the
+            // bottom edge, nearer the thumb.
+            val searchPinned = toolbarBottom && state.initialized && showSearch
             LazyVerticalGrid(
                 columns = columns,
                 state = gridState,
@@ -610,7 +630,9 @@ fun HomeScreen(
                     start = 8.dp + cutout.calculateStartPadding(ld),
                     end = 8.dp + cutout.calculateEndPadding(ld),
                     top = if (toolbarBottom) statusBarTop + 8.dp else 0.dp,
-                    bottom = if (toolbarBottom) navBarBottom + 72.dp else 16.dp,
+                    bottom = if (toolbarBottom) {
+                        navBarBottom + 72.dp + BottomBarLift + if (searchPinned) 64.dp else 0.dp
+                    } else 16.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -618,16 +640,8 @@ fun HomeScreen(
                 if (!toolbarBottom) {
                     item(span = { GridItemSpan(maxLineSpan) }) { libraryToolbar(false) }
                 }
-                if (state.initialized && showSearch) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        SearchField(
-                            value = state.query,
-                            onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
-                            placeholder = searchPlaceholder,
-                            modifier = Modifier.fillMaxWidth(),
-                            selected = HomeInputController.zone.value == HomeZone.Search,
-                        )
-                    }
+                if (state.initialized && showSearch && !toolbarBottom) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { librarySearch(Modifier.fillMaxWidth()) }
                 }
 
                 // List layout: one filter control instead of category sections. Stacking shelves
@@ -686,11 +700,12 @@ fun HomeScreen(
                                         Spacer(Modifier.height(6.dp))
                                         (listOf<String?>(null) + com.armsx2.GameCategories.names()).forEach { name ->
                                             val label = name ?: allLabel
+                                            val focusId = name?.let { "category-pick-$it" } ?: "category-pick"
                                             Row(
                                                 Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(10.dp))
-                                                    .controllerFocusable("category-pick-${'$'}label", RoundedCornerShape(10.dp),
+                                                    .controllerFocusable(focusId, RoundedCornerShape(10.dp),
                                                         onConfirm = { viewModel.setCategoryFilter(name); picking = false })
                                                     .combinedClickable(
                                                         onClick = { viewModel.setCategoryFilter(name); picking = false },
@@ -720,7 +735,7 @@ fun HomeScreen(
                 }
 
                 if (shownRecents.isNotEmpty()) {
-                    val recentsSelected = HomeInputController.zone.value == HomeZone.Recents
+                    val recentsSelected = HomeInputController.zone.value == HomeZone.Recents && com.armsx2.ui.common.PadInput.active.value
                     val recentSel = if (recentsSelected) HomeInputController.recentIndex.intValue else -1
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Column {
@@ -911,7 +926,14 @@ fun HomeScreen(
                     if (com.armsx2.ArcadeOnly.enabled.value && state.query.isBlank()) {
                         arcadeOnlyEmpty { viewModel.setArcadeOnly(false) }
                     } else {
-                        emptyLibrary(state.query.isBlank())
+                        val reason = when {
+                            state.query.isNotBlank() -> EmptyLibraryReason.Searching
+                            directories.isEmpty() -> EmptyLibraryReason.NoFolders
+                            state.allGames.isNotEmpty() -> EmptyLibraryReason.Filtered
+                            state.error != null -> EmptyLibraryReason.ScanFailed
+                            else -> EmptyLibraryReason.NoGames
+                        }
+                        emptyLibrary(reason)
                     }
                 } else if (state.layout == LibraryLayout.Shelf) {
                     // Fill each plank: chunk by how many covers fit the shelf width.
@@ -931,7 +953,7 @@ fun HomeScreen(
                             // Every row lays out on the same perShelf-slot grid, so a
                             // short last row keeps its covers packed left in sequence.
                             slotsPerRow = perShelf,
-                            selectedIndex = state.selectedIndex,
+                            selectedIndex = gridSelected,
                             startIndex = rowIndex * perShelf,
                             onLaunch = { viewModel.launch(it) },
                             onDetails = { menuGame = it },
@@ -958,7 +980,7 @@ fun HomeScreen(
                         if (state.layout == LibraryLayout.Grid) {
                             GameGridCard(
                                 game = game,
-                                selected = index == state.selectedIndex,
+                                selected = index == gridSelected,
                                 onSelect = { viewModel.setSelection(index) },
                                 onLaunch = { viewModel.launch(game) },
                                 onDetails = { menuGame = game },
@@ -966,7 +988,7 @@ fun HomeScreen(
                         } else {
                             GameListCard(
                                 game = game,
-                                selected = index == state.selectedIndex,
+                                selected = index == gridSelected,
                                 onClick = { viewModel.setSelection(index); viewModel.launch(game) },
                                 onDetails = { menuGame = game },
                             )
@@ -980,15 +1002,18 @@ fun HomeScreen(
             // grid's contentPadding gives the top bar (8dp + display cutout); otherwise
             // the bottom bar spans edge-to-edge and reads wider than the top.
             if (toolbarBottom) {
-                Box(
+                Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(
                             start = 8.dp + cutout.calculateStartPadding(ld),
                             end = 8.dp + cutout.calculateEndPadding(ld),
+                            bottom = BottomBarLift,
                         ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (searchPinned) librarySearch(Modifier.fillMaxWidth())
                     libraryToolbar(true)
                 }
             }
@@ -1079,23 +1104,21 @@ fun HomeScreen(
                 }
                 // Save states for this game, straight from the library. Only offered when some
                 // exist — a "Load state" row that opens onto nothing is worse than no row.
-                val slots by androidx.compose.runtime.produceState(initialValue = emptyList<com.armsx2.SaveSlotLookup.Slot>(), game.serial) {
+                val hasSaves by androidx.compose.runtime.produceState(initialValue = false, game.serial) {
                     value = withContext(Dispatchers.IO) {
-                        com.armsx2.SaveSlotLookup.slotsFor(context, game.serial)
+                        com.armsx2.ui.saves.SaveCatalog.hasSaves(context, game.serial)
                     }
                 }
-                if (slots.isNotEmpty())
+                if (hasSaves)
                 {
                     GameMenuAction("💾", str("games.loadState"), "game-menu.loadstate") {
                         menuGame = null
-                        // ★ The real Save Manager, not a bespoke list.
-                        //
-                        // It already renders slots as a grid with preview thumbnails and has its
-                        // own back button — which is both what was asked for and the answer to a
-                        // modal with no touch exit. contextGame exists for exactly this: it is how
-                        // the Save Manager already operates on a game that is not running.
-                        com.armsx2.runtime.MainActivityRuntime.contextGame.value = game
-                        com.armsx2.navigation.UiNavigator.navigate(com.armsx2.navigation.AppRoute.SaveManager)
+                        // The same Save Manager the drawer opens, listing every game's saves,
+                        // scrolled to this one. It reads the save folders and the library, so it
+                        // needs no game in context.
+                        com.armsx2.navigation.UiNavigator.navigate(
+                            com.armsx2.navigation.AppRoute.SaveManager(focusSerial = game.serial),
+                        )
                     }
                 }
                 GameMenuAction("⚙", str("action.settings"), "game-menu.settings") {
@@ -1177,10 +1200,11 @@ fun HomeScreen(
                 // Discs only: sets up the host:-loading ("quick load") layout for a game that
                 // wants one, by extracting this disc's files and pairing a modified ELF with it.
                 // Android cannot mount an ISO, so this is the only way the method is reachable
-                // here at all. An arcade game is not a disc either.
+                // here at all. An arcade game is not a disc either, nor is a playlist of discs.
                 if (!game.uri.toString().endsWith(".elf", ignoreCase = true) &&
                     !game.extension.equals("ELF", ignoreCase = true) &&
-                    game.extension != com.armsx2.arcade.Arcade.BADGE
+                    game.extension != com.armsx2.arcade.Arcade.BADGE &&
+                    game.discs.isEmpty()
                 ) {
                     GameMenuAction("⚡", str("games.quickLoad"), "game-menu.quickload") {
                         menuGame = null
@@ -1214,6 +1238,10 @@ fun HomeScreen(
                     viewModel.setHidden(game, !hidden)
                     menuGame = null
                 }
+                GameMenuAction("⚑", str("bugreport.menu.game"), "game-menu.report") {
+                    menuGame = null
+                    scope.launch { com.armsx2.ui.bugreport.BugReportFlow.openForGame(context, game) }
+                }
             }
           }
         }
@@ -1222,6 +1250,9 @@ fun HomeScreen(
     categoryGame?.let { game ->
         CategorySheet(game = game, onDismiss = { categoryGame = null })
     }
+
+    // After a crash: the evidence was set aside at startup, and the library is where the user is.
+    com.armsx2.ui.bugreport.CrashReportPrompt()
 
     quickLoadConfirm?.let { game ->
         val needBytes = remember(game.uri) { com.armsx2.QuickLoadSetup.estimatedBytes(context, game) }
@@ -1340,6 +1371,10 @@ fun HomeScreen(
         }
     }
 
+    if (com.armsx2.CoverSource.editing.value) {
+        CoverSourceSheet(onDismiss = { com.armsx2.CoverSource.editing.value = false })
+    }
+
     manageCategory?.let { category ->
         CategoryManageSheet(
             category = category,
@@ -1357,6 +1392,66 @@ fun HomeScreen(
                 manageCategory = null
             },
         )
+    }
+}
+
+/**
+ * Where covers are downloaded from (#1086): a GitHub repository laid out like xlenore's ps2-covers
+ * (owner/repo), or an address with {serial} in it; Default goes back to xlenore's.
+ */
+@Composable
+private fun CoverSourceSheet(onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf(com.armsx2.CoverSource.custom.value) }
+    val ok = com.armsx2.CoverSource.valid(text)
+    com.armsx2.ui.common.PadModal(
+        key = "cover-source",
+        onDismiss = onDismiss,
+        alignment = Alignment.BottomCenter,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SectionTitle(str("covers.source"))
+                Text(
+                    str("covers.source.desc"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                androidx.compose.material3.OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    singleLine = true,
+                    isError = !ok,
+                    placeholder = { Text("xlenore/ps2-covers") },
+                    supportingText = if (ok) null else ({ Text(str("covers.source.invalid")) }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    androidx.compose.material3.TextButton(onClick = {
+                        com.armsx2.CoverSource.set("")
+                        onDismiss()
+                    }) { Text(str("covers.source.default")) }
+                    androidx.compose.material3.TextButton(
+                        enabled = ok,
+                        onClick = {
+                            com.armsx2.CoverSource.set(text)
+                            onDismiss()
+                        },
+                    ) { Text(str("action.save")) }
+                }
+            }
+        }
     }
 }
 
@@ -1681,9 +1776,6 @@ private fun LibraryOverflowMenu(
             closeThen { onSort(HomeSort.RecentlyPlayed) }
         }
         OverflowSeparator()
-        // Memory card covers, a section of its own: each game's PS2 save icon, from the player's own
-        // cards, as its cover (Off / Animated / Still, cycling like Cover region), the Icon Museum,
-        // and a note on how it works.
         Text(
             text = str("games.section.memcardCovers"),
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
@@ -1808,6 +1900,17 @@ private fun LibraryOverflowMenu(
                     com.armsx2.CoverRegionIndex.set(next)
                     if (next != 0) com.armsx2.CoverRegionIndex.ensureBuilt(regionCtx)
                 }
+            }
+        }
+        // Where covers come from (#1086): xlenore's, or another repository or address.
+        run {
+            val source = com.armsx2.CoverSource.custom.value
+            LibraryOverflowItem(
+                glyph = "\u2193",
+                label = str("covers.source"),
+                trailing = source.ifEmpty { str("covers.source.default") }.let { if (it.length > 20) it.take(19) + "\u2026" else it },
+            ) {
+                closeThen { com.armsx2.CoverSource.editing.value = true }
             }
         }
         LibraryOverflowItem(
@@ -1942,13 +2045,23 @@ private fun LibraryOverflowItem(
     )
 }
 
-private fun LazyGridScope.emptyLibrary(noFolders: Boolean) {
+private enum class EmptyLibraryReason { Searching, NoFolders, Filtered, ScanFailed, NoGames }
+
+private fun LazyGridScope.emptyLibrary(reason: EmptyLibraryReason) {
     item(span = { GridItemSpan(maxLineSpan) }) {
+        val (title, message) = when (reason) {
+            EmptyLibraryReason.Searching -> str("games.search.placeholder") to str("games.search.hint")
+            EmptyLibraryReason.NoFolders -> str("games.empty.noFolders.title") to str("games.empty.noFolders.body")
+            EmptyLibraryReason.Filtered -> str("games.empty.noGames.title") to str("games.empty.filtered.body")
+            EmptyLibraryReason.ScanFailed -> str("games.empty.noGames.title") to str("games.empty.scanFailed.body")
+            EmptyLibraryReason.NoGames -> str("games.empty.noGames.title") to str("games.empty.noGames.body")
+        }
+        val showSetup = reason != EmptyLibraryReason.Searching && reason != EmptyLibraryReason.Filtered
         EmptyState(
-            title = if (noFolders) str("games.empty.noFolders.title") else str("games.search.placeholder"),
-            message = if (noFolders) str("games.empty.noFolders.body") else str("games.search.hint"),
-            actionLabel = if (noFolders) str("games.toolbar.setup") else null,
-            onAction = if (noFolders) MainActivityRuntime::reopenSetup else null,
+            title = title,
+            message = message,
+            actionLabel = if (showSetup) str("games.toolbar.setup") else null,
+            onAction = if (showSetup) MainActivityRuntime::reopenSetup else null,
             modifier = Modifier.fillMaxWidth().height(260.dp),
         )
     }
@@ -2085,44 +2198,7 @@ private fun GameMetadata(game: GameInfo) {
             Text("⏳ $played", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, maxLines = 1)
         }
         val ach = remember(game.serial, rev) { com.armsx2.PlayTime.achievements(game.serial) }
-        ach?.let { p ->
-            // Hardcore and softcore are different accomplishments on RetroAchievements — hardcore
-            // forbids save states, cheats and slow motion — so they get different treatment rather
-            // than being merged into one number. Lead with hardcore when any exists (it is the
-            // stricter figure), and only mention softcore separately when it is actually ahead.
-            val leadHardcore = p.hardcore > 0
-            val shown = if (leadHardcore) p.hardcore else p.softcore
-            val mastered = if (leadHardcore) p.masteredHardcore else p.masteredSoftcore
-            Text(
-                "🏆 $shown/${p.total}",
-                color = when {
-                    mastered && leadHardcore -> Color(0xFFFFC857)  // gold: mastered in hardcore
-                    mastered -> Color(0xFFB9C2CC)                  // silver: completed in softcore
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                fontSize = 11.sp,
-                maxLines = 1,
-            )
-            if (leadHardcore) {
-                Text(
-                    "HC",
-                    color = Color(0xFFFFC857),
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-            }
-            // Softcore ahead of hardcore: show what is still only earned in casual mode, so the gap
-            // is visible instead of the row silently under-reporting the collection.
-            if (leadHardcore && p.softcore > p.hardcore) {
-                Text(
-                    "+${p.softcore - p.hardcore} SC",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                )
-            }
-        }
+        ach?.let { com.armsx2.ui.common.AchievementProgressLabel(it) }
     }
 }
 
@@ -2180,8 +2256,10 @@ private fun showsMemcardCover(game: GameInfo): Boolean {
     if (!com.armsx2.memcard.MemcardCovers.enabled.value) return false
     val generation = com.armsx2.memcard.MemcardCovers.generation.intValue
     val customMap = LocalCustomCoverMap.current
-    return remember(game.uri, game.serial, customMap, generation) {
-        CustomCovers.matchIn(customMap, game) == null && com.armsx2.memcard.MemcardCovers.coverFor(game.serial) != null
+    val use3d = CoverArtStyle.use3d.value
+    return remember(game.uri, game.serial, customMap, generation, use3d) {
+        CustomCovers.matchIn(customMap, game, use3d)?.takeIf(CustomCovers::inCustomFolder) == null &&
+            com.armsx2.memcard.MemcardCovers.coverFor(game.serial) != null
     }
 }
 
@@ -2210,15 +2288,16 @@ private fun GameCover(
     val coverRegion = com.armsx2.CoverRegionIndex.region.intValue
     val coverPins = com.armsx2.CoverRegionIndex.perGameGeneration.intValue
     val customCoverMap = LocalCustomCoverMap.current
-    val custom = remember(game.uri, customCoverMap) { CustomCovers.matchIn(customCoverMap, game) }
+    val custom = remember(game.uri, customCoverMap, CoverArtStyle.use3d.value) { CustomCovers.matchIn(customCoverMap, game) }
     // A save icon from the player's own memory cards, when Memory Card Covers is on. A cover set
-    // by hand still wins; box art is what's left.
+    // by hand (covers/custom) still wins; box art is what's left, the covers folder's own first.
+    val setByHand = custom?.takeIf(CustomCovers::inCustomFolder)
     val memcardOn = com.armsx2.memcard.MemcardCovers.enabled.value
     val memcardGeneration = com.armsx2.memcard.MemcardCovers.generation.intValue
-    val memcard = remember(game.serial, memcardOn, memcardGeneration) {
-        if (custom == null) com.armsx2.memcard.MemcardCovers.coverFor(game.serial) else null
+    val memcard = remember(game.serial, memcardOn, memcardGeneration, setByHand) {
+        if (setByHand == null) com.armsx2.memcard.MemcardCovers.coverFor(game.serial) else null
     }
-    val model = custom ?: memcard ?: game.coverUrl
+    val model = setByHand ?: memcard ?: custom ?: game.coverUrl
     // In Animated mode a Memory Card Cover moves, as on the console, except while a game is
     // loaded (the library shown over it shouldn't take the game's CPU). The still picture under it
     // is hidden once the first moving frame is up, or the two (both transparent around the icon)
@@ -2227,8 +2306,8 @@ private fun GameCover(
         com.armsx2.runtime.MainActivityRuntime.eState.value == com.armsx2.EmuState.STOPPED &&
         // Nothing to see under the screensaver or the Icon Museum, so no frames drawn for it.
         !LibraryScreensaver.showing.value && !MemcardIconViewerState.open.value
-    // On the GPU a reflection draws the icon itself (the same key, so the same clock: it moves in
-    // step, for next to nothing); the software renderer's reflection reuses the tile's frames.
+    // On the GPU a reflection draws the icon itself (same key, so same clock, moving in step at
+    // negligible cost); the software renderer's reflection reuses the tile's frames.
     val gpu = IconGl.available.value
     val animating = moving && (liveIn == null || gpu)
     var animReady by remember(game.serial, animating) { mutableStateOf(false) }
@@ -2260,7 +2339,7 @@ private fun GameCover(
                     // A regional cover that isn't in the art repo would otherwise blank a cover the
                     // user already had — reported as "some games lose their covers when switching
                     // regions". Retry with this disc's own serial before giving up.
-                    val discUrl = custom?.let { null } ?: game.discCoverUrl
+                    val discUrl = if (custom != null && model == custom) null else game.discCoverUrl
                     if (discUrl != null && discUrl != model) {
                         SubcomposeAsyncImage(
                             model = discUrl,
@@ -2409,7 +2488,7 @@ object HomeInputController {
      *  Search, Recents, Grid. When the toolbar is at the bottom it isn't above. */
     private fun zoneAboveGrid(): HomeZone = when {
         recentCount > 0 -> HomeZone.Recents
-        searchAvailable -> HomeZone.Search
+        searchAvailable && !toolbarAtBottom -> HomeZone.Search
         !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
         else -> HomeZone.Grid
     }
@@ -2417,6 +2496,9 @@ object HomeInputController {
     fun move(dx: Int, dy: Int): Boolean {
         val viewModel = owner ?: return false
         userNavigated = true
+        // The press that switched from touch to the pad shows where the selection is: nothing was
+        // highlighted until now, so moving it would start from a spot nobody could see.
+        if (com.armsx2.ui.common.PadInput.justActivated) return true
         // Snapshot the highlight so we blip the nav sound only when it actually moves (not when a
         // press runs into an edge).
         val beforeZone = zone.value
@@ -2432,17 +2514,21 @@ object HomeInputController {
                     recentCount > 0 -> HomeZone.Recents
                     else -> HomeZone.Grid
                 }
-                toolbarAtBottom && dy < 0 -> zone.value = HomeZone.Grid
+                toolbarAtBottom && dy < 0 -> zone.value = if (searchAvailable) HomeZone.Search else HomeZone.Grid
                 dx != 0 && toolbarActions.isNotEmpty() ->
                     toolbarIndex.intValue = (toolbarIndex.intValue + dx).coerceIn(0, toolbarActions.lastIndex)
             }
-            HomeZone.Search -> when {
-                dy < 0 -> if (!toolbarAtBottom && toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            // With the toolbar at the bottom the search sits above it, below the grid.
+            HomeZone.Search -> if (toolbarAtBottom) when {
+                dy < 0 -> zone.value = HomeZone.Grid
+                dy > 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            } else when {
+                dy < 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                 dy > 0 -> zone.value = if (recentCount > 0) HomeZone.Recents else HomeZone.Grid
             }
             HomeZone.Recents -> when {
                 dy < 0 -> zone.value = when {
-                    searchAvailable -> HomeZone.Search
+                    searchAvailable && !toolbarAtBottom -> HomeZone.Search
                     !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
                     else -> HomeZone.Recents
                 }
@@ -2468,8 +2554,9 @@ object HomeInputController {
                 dy > 0 -> {
                     val before = viewModel.state.value.selectedIndex
                     viewModel.moveSelection(columns)
-                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom && toolbarActions.isNotEmpty()) {
-                        zone.value = HomeZone.Toolbar
+                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom) {
+                        if (searchAvailable) zone.value = HomeZone.Search
+                        else if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                     }
                 }
             }
@@ -2482,6 +2569,9 @@ object HomeInputController {
 
     fun confirm(): Boolean {
         val viewModel = owner ?: return false
+        // As in move(): a first press only shows the selection, so it cannot launch a game that
+        // was never highlighted.
+        if (com.armsx2.ui.common.PadInput.justActivated) return true
         com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.SELECT)
         when (zone.value) {
             HomeZone.Toolbar -> toolbarActions.getOrNull(toolbarIndex.intValue)?.invoke()
@@ -2677,8 +2767,8 @@ private fun ShelfGameCard(game: GameInfo, width: Dp, reflectionHeight: Dp, selec
             // Fade the reflection out toward the front of the shelf.
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x55000000)))))
         }
-        // Title under the cover when "Name on grid" is on — shelf covers honour it too now — and
-        // always under Memory Card Covers (see coverNames).
+        // Title under the cover when "Name on grid" is on, and always under Memory Card Covers
+        // (see coverNames).
         if (coverNames()) {
             Text(
                 game.displayTitle(EnglishTitles.enabled.value),

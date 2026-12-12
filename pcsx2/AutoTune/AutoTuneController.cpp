@@ -16,12 +16,11 @@ namespace
 	constexpr int kBlendingBasic = 1;
 
 	constexpr const char* kLeverNames[] = {
-		"iop-thread",
 		"ee-governor",
 		"resolution",
-		"gs-back-thread",
 		"download-mode",
 		"blending",
+		"display-scale",
 	};
 	static_assert(std::size(kLeverNames) == static_cast<size_t>(AutoTuneLever::Count));
 
@@ -35,24 +34,32 @@ namespace
 	};
 	static_assert(std::size(kBottleneckNames) == static_cast<size_t>(AutoTuneBottleneck::Count));
 
+	// The download modes a trial steps through, from the one that gives up the least to the one that gives up the
+	// most. See AutoTuneController::TargetFor for how the current mode picks its place on it.
+	constexpr int kDownloadLadder[] = {
+		AutoTuneDownloadMode::Asynchronous,
+		AutoTuneDownloadMode::NoReadbacks,
+		AutoTuneDownloadMode::Disabled,
+	};
+
 	// The order a bottleneck's levers are tried in. Every lever is tried at most once per value, so a lever
 	// that is not applicable (already on, forbidden, forced by the game database) is skipped.
-	constexpr AutoTuneLever kEeOrder[] = {AutoTuneLever::IopThread, AutoTuneLever::EeGovernor};
-	// The GS threads are the cause and the GPU is not: the back thread splits the CPU work, so it goes first.
-	constexpr AutoTuneLever kGsCpuOrder[] = {AutoTuneLever::GsBackThread, AutoTuneLever::Resolution,
+	constexpr AutoTuneLever kEeOrder[] = {AutoTuneLever::EeGovernor};
+	// The GS threads are the cause and the GPU is not.
+	constexpr AutoTuneLever kGsCpuOrder[] = {AutoTuneLever::Resolution, AutoTuneLever::DownloadMode, AutoTuneLever::Blending};
+	// The GPU is the cause. The display scale goes first: it only takes the output surface down to the size the
+	// game is rendered at, so the picture loses nothing the render had, and the GPU stops scaling it up to the
+	// screen. It is offered only where the output is bigger than the render. Then the resolution, which moves the
+	// GPU's work most. Then the download mode: a stall on readbacks reads as the GPU (the EE blocked on a GS that is
+	// not CPU-bound).
+	constexpr AutoTuneLever kGpuOrder[] = {AutoTuneLever::DisplayScale, AutoTuneLever::Resolution,
 		AutoTuneLever::DownloadMode, AutoTuneLever::Blending};
-	// The GPU is the cause: resolution is the lever that moves the GPU's work most. Then the download mode, ahead of
-	// the back thread: a stall on readbacks reads as the GPU (the EE blocked on a GS that is not CPU-bound), the
-	// mode is cheap to try (the light settle, no renderer reopen), and the back thread costs two renderer reopens
-	// when it does not help (OutRun and Need for Speed on the MQ65: 18 s late for it).
-	constexpr AutoTuneLever kGpuOrder[] = {AutoTuneLever::Resolution, AutoTuneLever::DownloadMode,
-		AutoTuneLever::GsBackThread, AutoTuneLever::Blending};
 	// The same two when the game is so far under full speed that a notch of resolution cannot close the gap
-	// (AutoTunePolicy::cheap_levers_first_below_pct): blending and the download mode go before resolution.
-	constexpr AutoTuneLever kGsCpuFarOrder[] = {AutoTuneLever::GsBackThread, AutoTuneLever::Blending,
+	// (AutoTunePolicy::cheap_levers_first_below_pct): blending and the download mode go before resolution. The
+	// display scale is still first: it costs no picture quality, so there is nothing to weigh it against.
+	constexpr AutoTuneLever kGsCpuFarOrder[] = {AutoTuneLever::Blending, AutoTuneLever::DownloadMode, AutoTuneLever::Resolution};
+	constexpr AutoTuneLever kGpuFarOrder[] = {AutoTuneLever::DisplayScale, AutoTuneLever::Blending,
 		AutoTuneLever::DownloadMode, AutoTuneLever::Resolution};
-	constexpr AutoTuneLever kGpuFarOrder[] = {AutoTuneLever::Blending, AutoTuneLever::DownloadMode,
-		AutoTuneLever::Resolution, AutoTuneLever::GsBackThread};
 
 	double Mean(double sum, size_t n)
 	{
@@ -156,9 +163,12 @@ void AutoTuneController::Reset()
 	m_trial = Trial();
 	m_rejected.clear();
 	m_retries.clear();
+	m_left_to_try = true;
+	m_last_lever = AutoTuneLever::Count;
 	m_exhausted_said = false;
 	std::fill(std::begin(m_reported), std::end(m_reported), false);
 	m_unclassified_cooldown = 0.0;
+	m_diagnoses = 0;
 	m_last_bottleneck = AutoTuneBottleneck::None;
 }
 
@@ -167,10 +177,41 @@ bool AutoTuneController::IsBad(const AutoTuneWindow& w) const
 	return w.speed_pct < m_policy.bad_speed_pct || w.late_frame_ratio >= m_policy.late_frame_ratio_bad;
 }
 
+bool AutoTuneController::LeavesTheRateToTheGovernor() const
+{
+	switch (m_phase)
+	{
+		case Phase::WarmUp:
+		case Phase::Watching:
+			return !m_left_to_try;
+		case Phase::Baselining:
+			return m_pending.lever == AutoTuneLever::EeGovernor;
+		default:
+			// A trial of the governor, or the settle after one, is the governor's to act in.
+			return m_last_lever == AutoTuneLever::EeGovernor;
+	}
+}
+
+bool AutoTuneController::Measuring() const
+{
+	switch (m_phase)
+	{
+		case Phase::Baselining:
+		case Phase::SettlingTrial:
+		case Phase::Measuring:
+			return true;
+		case Phase::SettlingAfter:
+			return m_settle_own;
+		default:
+			return false;
+	}
+}
+
 void AutoTuneController::EnterSettle(Phase phase, double seconds)
 {
 	m_phase = phase;
 	m_phase_seconds = seconds;
+	m_settle_own = true;
 	m_streak = 0;
 	m_streak_windows.clear();
 }
@@ -179,10 +220,8 @@ double AutoTuneController::SettleSecondsFor(AutoTuneLever lever) const
 {
 	switch (lever)
 	{
-		// These reset the recompilers or reopen the renderer, and the hitch that follows is longer.
-		case AutoTuneLever::IopThread:
+		// This resets the recompilers, and the hitch that follows is longer.
 		case AutoTuneLever::EeGovernor:
-		case AutoTuneLever::GsBackThread:
 			return m_policy.settle_heavy_seconds;
 		default:
 			return m_policy.settle_seconds;
@@ -251,17 +290,20 @@ AutoTuneBottleneck AutoTuneController::Classify(const AutoTuneWindow& m) const
 
 	if (m.mtvu_pct >= sat)
 		return AutoTuneBottleneck::Vu1;
-	// The IOP thread is the cause when the EE is stuck waiting for it: the EE then reads as saturated too (it
-	// spins), and the levers for an EE-bound game would not help. Its own CPU share is not evidence of that on
-	// its own: it paces itself against the EE and spins while it waits, so it reads saturated whenever the EE
-	// is, and the EE waiting 0% of its time for it says it keeps up. The CPU share is the answer only where the
-	// wait could not be measured.
+	// The IOP thread is the cause when the EE is stuck waiting for it; the EE spins there, so it reads saturated
+	// too. The IOP's own CPU share counts only where the wait could not be measured: it spins while it waits.
 	const bool iop_bound = m.ee_wait_iop_ratio.has_value() ? ee_blocked_on_iop : m.iop_pct >= sat;
 	if (iop_bound)
 		return AutoTuneBottleneck::Iop;
 
 	if (m.ee_pct >= sat)
 		return AutoTuneBottleneck::Ee;
+
+	// Nothing saturated, and the GS thread blocks on the GPU in the frames the game draws: such a frame runs the CPU's
+	// work and then the GPU's, one after the other. A stall on the GPU, whatever the EE's wait for the GS shows: on NFS
+	// Hot Pursuit 2 that wait is 15% or 21% of the EE's time depending on where the threads run.
+	if (m.gpu_waits_per_frame >= m_policy.gpu_waits_per_frame_stall)
+		return AutoTuneBottleneck::Gpu;
 
 	// Slow, nothing saturated, and no way to see the GPU or the EE's waits: what is left is the GPU.
 	if (!m.has_gpu_timer && !m.ee_wait_gs_ratio.has_value())
@@ -283,11 +325,6 @@ std::optional<double> AutoTuneController::TargetFor(AutoTuneLever lever, const A
 {
 	switch (lever)
 	{
-		case AutoTuneLever::IopThread:
-			if (!s.iop_thread_on && s.iop_thread_placeable && !s.iop_thread_forced)
-				return 1.0;
-			return std::nullopt;
-
 		case AutoTuneLever::EeGovernor:
 			if (!s.ee_governor_on && s.ee_governor_eligible && !s.ee_governor_forced && !s.hardcore)
 				return 1.0;
@@ -297,8 +334,7 @@ std::optional<double> AutoTuneController::TargetFor(AutoTuneLever lever, const A
 		{
 			if (!s.hw_renderer)
 				return std::nullopt;
-			// The largest notch below the current multiplier, never under the first notch (1x).
-			// A multiplier already at or under the first notch has nowhere to go.
+			// The largest notch below the current multiplier; at or under the first notch there is nowhere to go.
 			const auto& notches = m_policy.resolution_notches;
 			if (notches.empty() || s.resolution <= notches.front() + kValueEpsilon)
 				return std::nullopt;
@@ -311,30 +347,73 @@ std::optional<double> AutoTuneController::TargetFor(AutoTuneLever lever, const A
 			return target;
 		}
 
-		case AutoTuneLever::GsBackThread:
-			if (!s.gs_back_thread_on && s.gs_back_thread_allowed)
-				return 1.0;
-			return std::nullopt;
-
 		case AutoTuneLever::DownloadMode:
+		{
 			if (!s.hw_renderer || s.download_mode_forced)
 				return std::nullopt;
-			// Only a mode that reads back has anything to give up. Accurate and Force Full both read back
-			// and wait for it; Asynchronous reads back without making the EE wait; No Readbacks stops.
-			if (s.download_mode == AutoTuneDownloadMode::Accurate || s.download_mode == AutoTuneDownloadMode::AccurateForceFull)
-				return static_cast<double>(AutoTuneDownloadMode::Asynchronous);
-			if (s.download_mode == AutoTuneDownloadMode::Asynchronous)
-				return static_cast<double>(AutoTuneDownloadMode::NoReadbacks);
+
+			// The first rung of kDownloadLadder the current mode has not reached yet.
+			// Accurate and Force Full both read back and make the EE wait for it, so every rung is ahead of them;
+			// Asynchronous reads back without the wait, No Readbacks stops reading back, Disabled also stops the EE
+			// waiting on the GS thread. Unsynchronized is not on the ladder: it is a deliberate choice, and not a
+			// deterministic one, so it is left where the player put it.
+			size_t next;
+			switch (s.download_mode)
+			{
+				case AutoTuneDownloadMode::Accurate:
+				case AutoTuneDownloadMode::AccurateForceFull:
+					next = 0;
+					break;
+				case AutoTuneDownloadMode::Asynchronous:
+					next = 1;
+					break;
+				case AutoTuneDownloadMode::NoReadbacks:
+					next = 2;
+					break;
+				default:
+					return std::nullopt;
+			}
+
+			// A rung that was tried and did not help is stepped over, not the end of the ladder: Asynchronous not
+			// paying says nothing about the modes that stop reading back altogether.
+			for (; next < std::size(kDownloadLadder); next++)
+			{
+				const double mode = static_cast<double>(kDownloadLadder[next]);
+				if (!IsRejected(lever, mode, s))
+					return mode;
+			}
 			return std::nullopt;
+		}
+
+		case AutoTuneLever::DisplayScale:
+		{
+			if (!s.hw_renderer || !s.display_scale_available || s.display_base_short_side <= 0)
+				return std::nullopt;
+
+			// The smallest hw scaler step whose surface still holds the render: the render's short side is 448
+			// lines times the multiplier, and the setting counts in whole multiples of 448. A render bigger than
+			// the largest step is left to the resolution lever: shrinking the surface under it would throw away
+			// detail the render has.
+			const int step = static_cast<int>(std::ceil(s.resolution - kValueEpsilon));
+			if (step < 1 || step > kAutoTuneMaxDisplayScale)
+				return std::nullopt;
+
+			// Only a step that makes the surface smaller is a step. "Screen" is the base size; a step in force
+			// holds the short side to its multiple of 448, unless the screen is smaller than that.
+			const double base = s.display_base_short_side;
+			const double now = s.display_scale > 0 ? std::min(base, kAutoTuneBaseHeight * s.display_scale) : base;
+			if (kAutoTuneBaseHeight * step >= now - kValueEpsilon)
+				return std::nullopt;
+			return static_cast<double>(step);
+		}
 
 		case AutoTuneLever::Blending:
 		{
 			if (!s.hw_renderer)
 				return std::nullopt;
 			int floor = std::max(0, s.blending_floor);
-			// Basic to Minimum is a speed lever only where the GS thread on the CPU is the limit: on a GPU-bound
-			// game it measured +3.8% and -12% (SD865), and it is no help to a stall. Above Basic the steps are
-			// offered to every bottleneck.
+			// Basic to Minimum is a speed lever only where the GS thread on the CPU is the limit; it does not help
+			// a GPU-bound game or a stall. Above Basic the steps are offered to every bottleneck.
 			if (bottleneck != AutoTuneBottleneck::GsCpu)
 				floor = std::max(floor, kBlendingBasic);
 			if (s.blending_level > floor)
@@ -365,10 +444,10 @@ bool AutoTuneController::CheapLeversHaveSomethingToGive(double speed_pct, const 
 
 AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 {
-	// Average the bad windows that triggered this.
+	m_diagnoses++;
 	AutoTuneWindow mean;
 	mean.has_gpu_timer = m_streak_windows.front().has_gpu_timer;
-	double speed = 0, late = 0, ee = 0, mtgs = 0, gsb = 0, vu = 0, iop = 0, gpu = 0, wgs = 0, wvu = 0, wiop = 0;
+	double speed = 0, late = 0, ee = 0, mtgs = 0, gsb = 0, vu = 0, iop = 0, gpu = 0, gpu_waits = 0, wgs = 0, wvu = 0, wiop = 0;
 	size_t n_wgs = 0, n_wvu = 0, n_wiop = 0;
 	for (const AutoTuneWindow& w : m_streak_windows)
 	{
@@ -380,6 +459,7 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 		vu += w.mtvu_pct;
 		iop += w.iop_pct;
 		gpu += w.gpu_pct;
+		gpu_waits += w.gpu_waits_per_frame;
 		if (w.ee_wait_gs_ratio)
 		{
 			wgs += *w.ee_wait_gs_ratio;
@@ -405,6 +485,7 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 	mean.mtvu_pct = Mean(vu, n);
 	mean.iop_pct = Mean(iop, n);
 	mean.gpu_pct = Mean(gpu, n);
+	mean.gpu_waits_per_frame = Mean(gpu_waits, n);
 	if (n_wgs)
 		mean.ee_wait_gs_ratio = Mean(wgs, n_wgs);
 	if (n_wvu)
@@ -417,6 +498,8 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 
 	AutoTuneAction action;
 	action.bottleneck = bottleneck;
+	// Whatever this diagnosis finds, it is what auto-tune has left: a lever below sets it again.
+	m_left_to_try = false;
 
 	if (bottleneck == AutoTuneBottleneck::None)
 	{
@@ -437,7 +520,6 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 		return action;
 	}
 
-	// So far under full speed that one notch of resolution cannot close the gap: see the policy.
 	std::vector<double> streak_speeds;
 	for (const AutoTuneWindow& w : m_streak_windows)
 		streak_speeds.push_back(w.speed_pct);
@@ -468,6 +550,16 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 		const std::optional<double> target = TargetFor(order[i], state, bottleneck);
 		if (!target || IsRejected(order[i], *target, state))
 			continue;
+		// No readback is being waited on: skipped for now, not written off.
+		if (order[i] == AutoTuneLever::DownloadMode && mean.gpu_waits_per_frame < m_policy.download_waits_per_frame_min)
+			continue;
+		// The governor is the last resort: its trial waits until thread placement has nothing left to try, or the
+		// governor would not move (EECycleRateEligibility::others_first) and the trial would measure nothing.
+		if (order[i] == AutoTuneLever::EeGovernor && !state.placement_done)
+		{
+			m_left_to_try = true;
+			continue;
+		}
 
 		// The windows that triggered this are the start of the baseline; the trial starts once it has the rest.
 		m_pending = Pending();
@@ -476,6 +568,7 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 		m_pending.bottleneck = bottleneck;
 		m_pending.baseline = m_streak_windows;
 		m_pending.extra_wanted = m_policy.baseline_extra_windows;
+		m_left_to_try = true;
 		m_phase = Phase::Baselining;
 		m_phase_seconds = 0.0;
 		m_streak = 0;
@@ -486,7 +579,7 @@ AutoTuneAction AutoTuneController::Diagnose(const AutoTuneLeverState& state)
 	}
 
 	// Nothing left for this bottleneck. Said once; the session then stays quiet about it, for every class.
-	if (m_exhausted_said)
+	if (m_left_to_try || m_exhausted_said)
 		return action;
 	m_exhausted_said = true;
 	action.kind = AutoTuneAction::Kind::Exhausted;
@@ -526,6 +619,7 @@ AutoTuneAction AutoTuneController::StartPendingTrial(const AutoTuneLeverState& s
 
 	m_trial = Trial();
 	m_trial.lever = m_pending.lever;
+	m_last_lever = m_pending.lever;
 	m_trial.value = m_pending.value;
 	m_trial.bottleneck = m_pending.bottleneck;
 	m_trial.speed_before = AutoTuneSummarize(speeds);
@@ -561,10 +655,9 @@ uint32_t& AutoTuneController::RetriesFor(AutoTuneLever lever, double value)
 
 bool AutoTuneController::SceneChangedDuringTrial(double noise) const
 {
-	// The two halves of the measurement tell different stories. A trial's windows are one state of the game,
-	// the lever's; when the first half and the second half differ by more than the noise, something moved
-	// while they were taken. Two lumps of windows also make the spread-based noise estimate too small, which
-	// is how a loss inside the lumps looked certain. The governor ramps down and back by design.
+	// A trial's windows are one state of the game, the lever's. When the first and second half differ by more
+	// than the noise, something moved while they were taken. Two lumps of windows also make the spread-based
+	// noise estimate too small. The governor is exempt: it ramps down and back by design.
 	const size_t n = m_trial.speeds.size();
 	if (n >= m_policy.scene_halves_min_windows && n >= 4 && m_trial.lever != AutoTuneLever::EeGovernor)
 	{
@@ -586,13 +679,12 @@ bool AutoTuneController::SceneChangedDuringTrial(double noise) const
 	};
 	switch (m_trial.lever)
 	{
-		case AutoTuneLever::IopThread:
 		case AutoTuneLever::EeGovernor:
 			return moved(m_trial.gs_before, m_trial.gs_ms) || moved(m_trial.gpu_before, m_trial.gpu_ms);
 		case AutoTuneLever::Resolution:
 		case AutoTuneLever::Blending:
+		case AutoTuneLever::DisplayScale:
 			return moved(m_trial.ee_before, m_trial.ee_ms);
-		case AutoTuneLever::GsBackThread:
 		case AutoTuneLever::DownloadMode:
 			return moved(m_trial.gpu_before, m_trial.gpu_ms);
 		default:
@@ -602,6 +694,10 @@ bool AutoTuneController::SceneChangedDuringTrial(double noise) const
 
 AutoTuneAction AutoTuneController::FinishTrial()
 {
+	// The governor is the EE's only lever: once it has been tried, auto-tune has nothing left for the EE.
+	if (m_trial.lever == AutoTuneLever::EeGovernor)
+		m_left_to_try = false;
+
 	const AutoTuneStat speed_after = AutoTuneSummarize(m_trial.speeds);
 	const AutoTuneStat cost_after = AutoTuneSummarize(m_trial.costs);
 	const double late_after = Mean(m_trial.late_sum, m_trial.collected);
@@ -622,16 +718,14 @@ AutoTuneAction AutoTuneController::FinishTrial()
 	                   (!was_good_speed || was_late);
 
 	// Keep: the speed clearly rose, or reached full speed. Only the speed earns a keep. A cost falls whenever
-	// work is split over more threads, whether or not the game is faster (the GS back thread on God of War II:
-	// -14% GS cost, speed 39.7% -> 39.5%, the EE still the limit), so a lower cost on its own is not a reason to
-	// give up a core or a setting.
+	// work is split over more threads, whether or not the game is faster, so a lower cost on its own is not a
+	// reason to give up a core or a setting.
 	const bool keep = fixed || speed.clear;
 	// Reject, and remember it: the speed clearly fell, or it shows no gain even allowing for the noise and the
 	// cost shows none either. Anything else is looked at for longer, and then inconclusive.
 	//
-	// The speed clearly fell, whatever the cost did: the lever made things worse, and that is as good a
-	// measurement as there is. It ends the trial at the first look instead of keeping the player at the lower
-	// speed for another eight windows.
+	// A speed that clearly fell is rejected at the first look, whatever the cost did, so the player is not kept at
+	// the lower speed while more windows are taken.
 	const bool hurt = speed.worse;
 	// A cost that clearly fell is the one thing that holds a flat speed back from a rejection at the first look:
 	// the speed may follow it. If it does not, the longer look ends in a rejection (below).
@@ -745,7 +839,7 @@ AutoTuneAction AutoTuneController::OnWindow(const AutoTuneWindow& w, const AutoT
 			return none;
 
 		case Phase::Watching:
-			if (!IsBad(w))
+			if (!IsBad(w) || state.placement_first)
 			{
 				m_streak = 0;
 				m_streak_windows.clear();
@@ -769,7 +863,7 @@ AutoTuneAction AutoTuneController::OnWindow(const AutoTuneWindow& w, const AutoT
 		case Phase::Baselining:
 			// The problem has to still be there: a window that is fine ends the diagnosis, and the next bad
 			// streak starts over.
-			if (!IsBad(w))
+			if (!IsBad(w) || state.placement_first)
 			{
 				m_phase = Phase::Watching;
 				m_phase_seconds = 0.0;
@@ -854,16 +948,24 @@ std::optional<AutoTuneAction> AutoTuneController::OnDisturbance(AutoTuneDisturba
 		m_streak = 0;
 		m_streak_windows.clear();
 	}
-	else if (m_phase == Phase::SettlingAfter)
+	else
 	{
-		// Already settling: wait for whichever is longer.
-		m_phase_seconds = std::max(m_phase_seconds, m_policy.settle_seconds);
-		m_streak = 0;
-		m_streak_windows.clear();
-	}
-	else if (m_phase != Phase::WarmUp)
-	{
-		EnterSettle(Phase::SettlingAfter, m_policy.settle_seconds);
+		// A placement switch's windows are placement's for as long as it settles them, so no diagnosis reads them.
+		const double settle = kind == AutoTuneDisturbance::StructureChange ? m_policy.settle_heavy_seconds : m_policy.settle_seconds;
+		if (m_phase == Phase::SettlingAfter)
+		{
+			// Already settling: wait for whichever is longer.
+			m_phase_seconds = std::max(m_phase_seconds, settle);
+			m_settle_own = m_settle_own || result.has_value();
+			m_streak = 0;
+			m_streak_windows.clear();
+		}
+		else if (m_phase != Phase::WarmUp)
+		{
+			// The settle is auto-tune's own only when it is undoing a trial here.
+			EnterSettle(Phase::SettlingAfter, settle);
+			m_settle_own = result.has_value();
+		}
 	}
 
 	return result;

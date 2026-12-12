@@ -26,17 +26,16 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 
 /**
- * Online Icons: the save icons of the PS2 Icon Open Database (ps2iodb.com, founded by Issun and
- * built by its contributors), for games with no save on the player's cards and no icon found on
- * their disc, and for the Icon Museum. The player picks what to download, one icon, the ones for
- * their games or the whole set, and can remove any of it again; what is downloaded stays on the
- * device, compressed, in an [OnlineIconStore]. tools/memcard-icons publishes the files at [BASE].
+ * Online Icons: save icons from the PS2 Icon Open Database (ps2iodb.com), used for games with no
+ * save on the player's cards and no icon found on their disc, and for the Icon Museum. The player
+ * downloads one icon, the ones for their games or the whole set, and can remove any of it again.
+ * Downloaded icons stay on the device, compressed, in an [OnlineIconStore]. [BASE] serves the files.
  */
 object OnlineIcons {
     const val BASE = "https://icons.ps2ktxpak.net/"
 
-    /** The download counter behind "Popular Today" (tools/memcard-icons/stats-worker): today's
-     *  most downloaded icons, and where the app says which icons it downloaded on purpose. */
+    /** The download counter behind "Popular Today": serves today's most downloaded icons and
+     *  receives which icons the app downloaded on purpose. */
     const val STATS = "https://iconstats.ps2ktxpak.net/"
     private const val ZIP = "memcard-icons.zip"
     private const val TAG = "OnlineIcons"
@@ -58,14 +57,12 @@ object OnlineIcons {
         data class Failed(val why: String) : Status
     }
 
-    /** What a download is doing, for the browser and the menu row. */
     val status = mutableStateOf<Status>(Status.Idle)
 
     /** Bumped when icons are downloaded or removed, or the catalog changes, so covers, the Museum
      *  and the browser look again. */
     val generation = mutableIntStateOf(0)
 
-    /** One icon in the catalog: which game, which of its saves, and who contributed it. */
     class Entry(val hash: String, val title: String, val label: String, val contributors: String)
 
     @Volatile private var store: OnlineIconStore? = null
@@ -82,8 +79,6 @@ object OnlineIcons {
         previews = File(context.cacheDir, PREVIEW_DIR)
     }
 
-    // ---- what is on the device ----------------------------------------------------------------
-
     /** The icon for [serial], by hash, whether downloaded or not. */
     fun hashFor(serial: String): String? = store?.hashFor(serial)
 
@@ -96,8 +91,6 @@ object OnlineIcons {
 
     /** A downloaded icon's bytes, icon.sys (964 bytes) and then the icon, or null. */
     fun read(hash: String): ByteArray? = store?.read(hash)
-
-    // ---- the server ---------------------------------------------------------------------------
 
     /** Fetches the index and the catalog when they changed. True when both are on the device,
      *  fetched now or before (offline, the last ones do). */
@@ -149,13 +142,11 @@ object OnlineIcons {
         cached?.takeIf { it.isFile }?.let { f ->
             runCatching { decode(f.inputStream(), MAX_ICON_BYTES.toLong()) }.getOrNull()?.let { return@withContext it }
         }
-        val compressed = fetchIcon(hash) ?: return@withContext null
+        val compressed = (fetchIcon(hash) as? Fetch.Got)?.bytes ?: return@withContext null
         val bytes = s.decodeChecked(hash, compressed) ?: return@withContext null
         cached?.let { f -> runCatching { f.parentFile?.mkdirs(); f.writeBytes(compressed) } }
         bytes
     }
-
-    // ---- downloads ----------------------------------------------------------------------------
 
     /** Downloads the whole set in the background, as one file unpacked as it arrives, or icon by
      *  icon when the server hasn't got the one file; [status] follows it. What arrived stays if it
@@ -200,44 +191,81 @@ object OnlineIcons {
         launch { s -> installEach(s, hashes, report = true) }
     }
 
-    /** Fetches each icon not on the device yet, [PARALLEL] at a time, taking any a preview already
-     *  fetched from there, and when [report], tells the counter which arrived. Null when it went
-     *  well, else why not. */
+    /**
+     * Fetches each icon not on the device yet, [PARALLEL] at a time, taking any a preview already
+     * fetched from there, and when [report], tells the counter which arrived. Null when it went
+     * well, else why not.
+     *
+     * The server turns requests away (HTTP 429) when too many come at once: then every worker waits
+     * as long as it asks (Retry-After, else a doubling pause), fewer ask at a time from then on, and
+     * the icon is asked for again; the count goes on through all of it, so a long set never looks
+     * stuck at its end.
+     */
     private suspend fun installEach(s: OnlineIconStore, hashes: Collection<String>, report: Boolean): String? = coroutineScope {
         val todo = hashes.filterNot { s.isInstalled(it) }.distinct()
         val queue = java.util.concurrent.ConcurrentLinkedQueue(todo)
         val done = java.util.concurrent.atomic.AtomicInteger()
-        val failed = java.util.concurrent.atomic.AtomicInteger()
         val arrived = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        val missed = java.util.concurrent.atomic.AtomicInteger()
+        // Until when every worker holds off (the server asked), and how many may ask at once.
+        val holdUntil = java.util.concurrent.atomic.AtomicLong(0L)
+        val allowed = java.util.concurrent.atomic.AtomicInteger(PARALLEL)
         status.value = Status.Working(0, todo.size.toLong(), bytes = false)
-        (1..PARALLEL).map {
+        (1..PARALLEL).map { worker ->
             async {
                 while (true) {
                     ensureActive()
+                    // A worker past the number allowed now sits out, without taking an icon.
+                    if (worker > allowed.get()) { kotlinx.coroutines.delay(400); if (queue.isEmpty()) break; continue }
                     val hash = queue.poll() ?: break
                     val cached = previewFile(hash)?.takeIf { it.isFile }?.let { runCatching { it.readBytes() }.getOrNull() }
-                    val ok = (cached != null && s.install(hash, cached)) || (fetchIcon(hash)?.let { s.install(hash, it) } == true)
-                    if (ok) arrived += hash else failed.incrementAndGet()
-                    previewFile(hash)?.delete()
+                    var ok = cached != null && s.install(hash, cached)
+                    var busy = 0
+                    var errors = 0
+                    while (!ok) {
+                        val wait = holdUntil.get() - System.currentTimeMillis()
+                        if (wait > 0) kotlinx.coroutines.delay(wait)
+                        when (val got = fetchIcon(hash)) {
+                            is Fetch.Got -> { ok = s.install(hash, got.bytes); break }
+                            is Fetch.Busy -> {
+                                if (++busy > 8) break
+                                val pause = got.retryAfterMs ?: (1_000L shl (busy - 1).coerceAtMost(5))
+                                holdUntil.accumulateAndGet(System.currentTimeMillis() + pause) { a, b -> maxOf(a, b) }
+                                allowed.updateAndGet { maxOf(2, it / 2) }
+                            }
+                            Fetch.Error -> { if (++errors > 1) break; kotlinx.coroutines.delay(1_000) }
+                            Fetch.Missing -> break
+                        }
+                    }
+                    if (ok) { arrived += hash; previewFile(hash)?.delete() } else missed.incrementAndGet()
                     val n = done.incrementAndGet()
-                    if (n % 16 == 0 || n == todo.size) status.value = Status.Working(n.toLong(), todo.size.toLong(), bytes = false)
+                    if (n % 8 == 0 || n == todo.size) status.value = Status.Working(n.toLong(), todo.size.toLong(), bytes = false)
                 }
             }
         }.awaitAll()
         if (report && arrived.isNotEmpty()) scope.launch { reportDownloads(arrived.toList()) }
         when {
-            todo.isNotEmpty() && failed.get() == todo.size -> "can't reach the icon server"
-            failed.get() > 0 -> "%d icons didn't download".format(failed.get())
+            todo.isNotEmpty() && missed.get() == todo.size -> "can't reach the icon server"
+            missed.get() > 0 -> "%d icons didn't download".format(missed.get())
             else -> null
         }
     }
 
-    // ---- Popular Today ---------------------------------------------------------------------------
+    /** What asking the server for one icon brought. */
+    private sealed class Fetch {
+        class Got(val bytes: ByteArray) : Fetch()
+        /** Turned away for now (HTTP 429 or 503), with how long it asked to wait, if it said. */
+        class Busy(val retryAfterMs: Long?) : Fetch()
+        /** Not there (another HTTP status). */
+        object Missing : Fetch()
+        /** The connection failed. */
+        object Error : Fetch()
+    }
 
     /** Today's most downloaded icons, most first, as the counter last said; null before it has. */
     val popular = mutableStateOf<List<String>?>(null)
 
-    /** Asks the counter for today's most downloaded icons. Keeps the last answer when it can't. */
+    /** Keeps the last answer when the counter can't be reached. */
     suspend fun refreshPopular() {
         val list = withContext(Dispatchers.IO) {
             val conn = open(STATS + "popular") ?: return@withContext null
@@ -307,13 +335,18 @@ object OnlineIcons {
 
     private fun previewFile(hash: String): File? = previews?.let { File(it, "$hash.zst") }
 
-    private fun fetchIcon(hash: String): ByteArray? {
-        val conn = open(BASE + "icons/$hash.zst") ?: return null
+    private fun fetchIcon(hash: String): Fetch {
+        val conn = open(BASE + "icons/$hash.zst") ?: return Fetch.Error
         return try {
-            if (conn.responseCode == HttpURLConnection.HTTP_OK) conn.inputStream.use { it.readBounded(MAX_ICON_BYTES) } else null
+            when (val code = conn.responseCode) {
+                HttpURLConnection.HTTP_OK -> Fetch.Got(conn.inputStream.use { it.readBounded(MAX_ICON_BYTES) })
+                429, HttpURLConnection.HTTP_UNAVAILABLE ->
+                    Fetch.Busy(conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(0L, 60L)?.times(1000L))
+                else -> { Log.w(TAG, "fetch icon $hash: HTTP $code"); Fetch.Missing }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "fetch icon $hash", e)
-            null
+            Fetch.Error
         } finally {
             conn.disconnect()
         }

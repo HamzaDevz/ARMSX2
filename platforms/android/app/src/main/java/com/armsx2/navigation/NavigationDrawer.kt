@@ -119,6 +119,10 @@ private data class DrawerItem(
     // Overlay the live "friends online" count on this row's glyph. Only Friends uses it — the
     // point is to be visible from the drawer without opening the screen.
     val friendsBadge: Boolean = false,
+    // PS2 Mode shows the PS2 menu's ring of orbs in place of a glyph.
+    val ps2Orbs: Boolean = false,
+    // A tap sounds as the pad's Confirm does (its select, or the BIOS's own once PS2 Mode is in).
+    val tapSound: Boolean = false,
 )
 
 @Composable
@@ -197,6 +201,7 @@ private fun DrawerContent(selected: AppRoute, onNavigate: (AppRoute) -> Unit, on
         // Boot straight into the PS2 system BIOS with no disc — distinct from "BIOS Location"
         // below, which only points the emulator at your BIOS file.
         DrawerItem("bios.boot.title", "▶️", onAction = { MainActivityRuntime.startBios(); onDismiss() }),
+        DrawerItem("ps2.mode", "", onAction = { com.armsx2.ui.ps2.Ps2Mode.enter(); onDismiss() }, ps2Orbs = true, tapSound = true),
         // Pick a file and run it, without it joining the library. Sits next to Boot BIOS because
         // both are "start something that is not a library entry".
         DrawerItem("action.launchGame", "📂", onAction = { MainActivityRuntime.promptLaunchGame(); onDismiss() }),
@@ -211,12 +216,11 @@ private fun DrawerContent(selected: AppRoute, onNavigate: (AppRoute) -> Unit, on
             onAction = { MainActivityRuntime.reopenSetup(); onDismiss() }),
         DrawerItem("setup.step.bios.title", "📀", AppRoute.BiosManager()),
         DrawerItem("memcard.title", "💾", AppRoute.MemoryCardManager()),
-        DrawerItem("savestate.title.loadManage", "📥", AppRoute.SaveManager),
+        DrawerItem("savestate.title.loadManage", "📥", AppRoute.SaveManager()),
         DrawerItem("tab.controls", "🕹️", AppRoute.ControllerManager),
         DrawerItem("patches.dialog.patchesAndCheats", "🪄", AppRoute.PatchManager),
         DrawerItem("renderer.section.texturePacks", "🖌️", AppRoute.TextureManager),
-        // Namco System 246/256 arcade games: their folder, boot files, BIOS and imports. The ARMSX2
-        // logo in PCSX2x6's red.
+        // Namco System 246/256 arcade games: their folder, boot files, BIOS and imports.
         DrawerItem("arcade.title", "👾", AppRoute.Arcade, glyphIcon = com.armsx2.R.drawable.ic_arcade),
     )
     // Link-out rows: they reuse the existing onAction path (like Boot BIOS) rather than a
@@ -236,6 +240,10 @@ private fun DrawerContent(selected: AppRoute, onNavigate: (AppRoute) -> Unit, on
         // About left the settings tab strip: it is a read-only page, not a setting, and it sat in
         // the tab row costing a slot on every settings visit.
         DrawerItem("about.title", "ℹ️", AppRoute.About),
+        // Problems outside a game (or with the one running behind the library). In-game reports
+        // start from the pause menu, where the scene can be captured.
+        DrawerItem("bugreport.menu.title", "⚑",
+            onAction = { com.armsx2.ui.bugreport.BugReportFlow.openGeneral(context); onDismiss() }),
     )
     // Exit gets its own trailing section. It was briefly filed under ABOUT, next to the Discord and
     // GitHub links, where nobody would think to look for "quit".
@@ -305,6 +313,8 @@ private fun DrawerSection(
             iconTint = item.iconTint,
             glyphIcon = item.glyphIcon,
             friendsBadge = item.friendsBadge,
+            ps2Orbs = item.ps2Orbs,
+            tapSound = item.tapSound,
             selected = item.destination != null && sameDestination(selected, item.destination),
             onClick = { item.onAction?.invoke() ?: item.destination?.let(onNavigate) },
         )
@@ -322,15 +332,26 @@ private fun DrawerRow(
     iconTint: Color? = null,
     glyphIcon: Int? = null,
     friendsBadge: Boolean = false,
+    ps2Orbs: Boolean = false,
+    tapSound: Boolean = false,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
+    // The pad's Confirm adds a select sound to an action that made none (SettingsControllerNav); a
+    // tap on a row that asks for it does the same, so both ways in sound alike.
+    val onTap = if (!tapSound) onClick else {
+        {
+            val before = com.armsx2.MenuSfx.lastPlayedAt()
+            onClick()
+            if (com.armsx2.MenuSfx.lastPlayedAt() == before) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.SELECT)
+        }
+    }
     val contentColor = when {
         selected -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
     Surface(
-        onClick = onClick,
+        onClick = onTap,
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             .controllerFocusable(controllerId, RoundedCornerShape(18.dp), onConfirm = onClick),
         shape = RoundedCornerShape(18.dp),
@@ -341,7 +362,11 @@ private fun DrawerRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (glyphIcon != null) {
+            if (ps2Orbs) {
+                Box(Modifier.width(32.dp), contentAlignment = Alignment.CenterStart) {
+                    com.armsx2.ui.ps2.Ps2OrbsIcon(Modifier.size(26.dp))
+                }
+            } else if (glyphIcon != null) {
                 Box(Modifier.width(32.dp)) {
                     com.armsx2.ui.common.GlyphSizedImage(glyph, 22.sp, painterResource(glyphIcon), FontWeight.Bold)
                 }
@@ -369,8 +394,9 @@ private fun sameDestination(current: AppRoute, target: AppRoute): Boolean = when
     is AppRoute.Settings -> current is AppRoute.Settings
     is AppRoute.BiosManager -> current is AppRoute.BiosManager
     is AppRoute.MemoryCardManager -> current is AppRoute.MemoryCardManager
-    AppRoute.SaveManager -> current is AppRoute.SaveManager
+    is AppRoute.SaveManager -> current is AppRoute.SaveManager
     AppRoute.ControllerManager -> current is AppRoute.ControllerManager
+    AppRoute.ControllerPreview -> current is AppRoute.ControllerPreview
     AppRoute.PatchManager -> current is AppRoute.PatchManager
     AppRoute.TextureManager -> current is AppRoute.TextureManager
     AppRoute.Arcade -> current is AppRoute.Arcade

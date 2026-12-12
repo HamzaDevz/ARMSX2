@@ -236,7 +236,6 @@ bool ImGuiManager::InitializeFullscreenUI()
 
 void ImGuiManager::Shutdown(bool clear_state)
 {
-	// Creates or releases device textures, whose pool the GS back thread also uses.
 	GSDrainBackQueue();
 
 	DestroySoftwareCursorTextures();
@@ -367,7 +366,16 @@ void ImGuiManager::NewFrame()
 		UpdateScale();
 	}
 
+	// NavUpdate() hides the nav cursor on every frame a NoNavInputs window holds focus: the on-screen
+	// keyboard while it is open, or the implicit Debug window when nothing else has focus. That is
+	// not a mouse click, so put the cursor back; otherwise the window that gets focus next has a
+	// selected item but no highlight until the first direction press. Only a cursor that was visible
+	// is restored, so a click (which hides it before this point) still keeps it hidden.
+	ImGuiContext& g = *GImGui;
+	const bool nav_cursor_was_visible = g.NavCursorVisible;
 	ImGui::NewFrame();
+	if (nav_cursor_was_visible && g.NavWindow && (g.NavWindow->Flags & ImGuiWindowFlags_NoNavInputs))
+		g.NavCursorVisible = true;
 
 	// Disable nav input on the implicit (Debug##Default) window. Otherwise we end up requesting keyboard
 	// focus when there's nothing there. We use GetCurrentWindowRead() because otherwise it'll make it visible.
@@ -866,6 +874,12 @@ struct OSDMessage
 static std::deque<OSDMessage> s_osd_active_messages;
 static std::deque<OSDMessage> s_osd_posted_messages;
 static std::mutex s_osd_messages_lock;
+static std::atomic<ImGuiManager::OSDMessageHook> s_osd_message_hook{nullptr};
+
+void ImGuiManager::SetOSDMessageHook(OSDMessageHook hook)
+{
+	s_osd_message_hook.store(hook, std::memory_order_release);
+}
 
 void Host::AddOSDMessage(std::string message, float duration /*= 2.0f*/)
 {
@@ -878,6 +892,12 @@ void Host::AddKeyedOSDMessage(std::string key, std::string message, float durati
 		Console.WriteLn(Color_StrongGreen, fmt::format("OSD [{}]: {}", key, message));
 	else
 		Console.WriteLn(Color_StrongGreen, fmt::format("OSD: {}", message));
+
+	if (const ImGuiManager::OSDMessageHook hook = s_osd_message_hook.load(std::memory_order_acquire))
+	{
+		hook(key, message, duration);
+		return;
+	}
 
 	const Common::Timer::Value current_time = Common::Timer::GetCurrentValue();
 
@@ -901,6 +921,12 @@ void Host::AddIconOSDMessage(std::string key, const char* icon, const std::strin
 	else
 		Console.WriteLn(Color_StrongGreen, fmt::format("OSD: {}", message));
 
+	if (const ImGuiManager::OSDMessageHook hook = s_osd_message_hook.load(std::memory_order_acquire))
+	{
+		hook(key, message, duration);
+		return;
+	}
+
 	const Common::Timer::Value current_time = Common::Timer::GetCurrentValue();
 
 	OSDMessage msg = {};
@@ -918,6 +944,13 @@ void Host::AddIconOSDMessage(std::string key, const char* icon, const std::strin
 
 void Host::RemoveKeyedOSDMessage(std::string key)
 {
+	if (const ImGuiManager::OSDMessageHook hook = s_osd_message_hook.load(std::memory_order_acquire))
+	{
+		if (!key.empty())
+			hook(key, {}, 0.0f);
+		return;
+	}
+
 	OSDMessage msg = {};
 	msg.key = std::move(key);
 	msg.duration = 0.0f;
@@ -928,6 +961,9 @@ void Host::RemoveKeyedOSDMessage(std::string key)
 
 void Host::ClearOSDMessages()
 {
+	if (const ImGuiManager::OSDMessageHook hook = s_osd_message_hook.load(std::memory_order_acquire))
+		hook({}, {}, 0.0f);
+
 	{
 		std::unique_lock<std::mutex> lock(s_osd_messages_lock);
 		s_osd_posted_messages.clear();
@@ -1465,7 +1501,6 @@ void ImGuiManager::CreateSoftwareCursorTextures()
 
 void ImGuiManager::DestroySoftwareCursorTextures()
 {
-	// Creates or releases device textures, whose pool the GS back thread also uses.
 	GSDrainBackQueue();
 
 	for (u32 i = 0; i < InputManager::MAX_POINTER_DEVICES; i++)
@@ -1476,7 +1511,6 @@ void ImGuiManager::DestroySoftwareCursorTextures()
 
 void ImGuiManager::UpdateSoftwareCursorTexture(u32 index)
 {
-	// Creates or releases device textures, whose pool the GS back thread also uses.
 	GSDrainBackQueue();
 
 	SoftwareCursor& sc = s_software_cursors[index];

@@ -4,28 +4,30 @@ import java.util.zip.CRC32
 
 /**
  * Finds a game's save icon on its own disc, so a game with no save yet can still have a Memory
- * Card Cover. The game has to keep the icon somewhere it can copy it to a memory card from, and
- * it is nearly always one of three places, tried cheapest first:
+ * Card Cover. The icon is nearly always in one of three places, tried cheapest first:
  *
  * 1. The main executable (named in SYSTEM.CNF) or a small file of its own (ICON.ICO, VIEW.ICO,
- *    SAVEGAME.ICO...): a few MB read, well under a second.
+ *    SAVEGAME.ICO...): a few MB read.
  * 2. An entry in the game's data archive. Entries start on a sector, and archives list where
  *    their entries start in a table near the front (or back) of the file, or in a small index
- *    file beside it. So rather than read a 4 GB disc, read those tables and look at the first
- *    bytes of each entry. Jackie Chan's DATA1.AIF lists its icons at 480 MB in; Chaos Legion's
- *    sit 16 KB into LEGION.DAT.
- * 3. Nowhere readable: packed in a compressed archive (Crash Twinsanity). Only a save helps then.
+ *    file beside it. So the tables are read and only the first bytes of each entry examined,
+ *    rather than the whole disc.
+ * 3. Nowhere readable, e.g. packed in a compressed archive. Only a save helps then.
  *
- * CVM files (CRI's ROFS, used by Persona, Tales and Sonic) are an ISO volume inside a file, so
- * their contents join the file list as if they were on the disc itself.
+ * CVM files (CRI's ROFS) are an ISO volume inside a file, so their contents join the file list as
+ * if they were on the disc itself.
  *
  * Every candidate is confirmed by parsing it whole as an icon, and the PS2's network-settings icon
  * (SYS_NET.ICO, shipped on online games' discs) is never taken for the game's own. No icon.sys is
  * taken from a disc: the "PS2D" in an executable is nearly always code that writes one, not a
  * template, and the real templates found are the network settings' or light everything fully.
+ *
+ * A disc can also carry another game's icon, left from a studio's earlier game, and it can be the
+ * biggest. Given a judge ([IconShapes]), an icon known as another title's is never taken, and one
+ * known as the game's own beats any other found at the same step.
  */
 object DiscIcons {
-    class Found(val icon: ByteArray, val where: String)
+    class Found(val icon: ByteArray, val where: String, val verdict: IconShapes.Verdict)
 
     /** How a search went, for measuring. */
     class Stats {
@@ -40,7 +42,7 @@ object DiscIcons {
         val base get() = name.substringBeforeLast('.')
     }
 
-    private class Candidate(val bytes: ByteArray, val where: String, val score: Long)
+    private class Candidate(val bytes: ByteArray, val where: String, val score: Long, val verdict: IconShapes.Verdict)
 
     // Media never holds an icon; its streams are most of a disc, so skipping them is most of the win.
     private val MEDIA = setOf(
@@ -58,22 +60,25 @@ object DiscIcons {
     private const val SYS_NET_CRC = 0x2c6bee19L
     private const val SYS_NET_LENGTH = 33688
 
-    fun find(disc: DiscImage, stats: Stats = Stats()): Found? {
+    /** The game's icon on [disc], or null. [judge] says whether an icon is the game's own, another
+     *  game's or not known; without one, every icon is not known. */
+    fun find(disc: DiscImage, stats: Stats = Stats(), judge: ((ByteArray) -> IconShapes.Verdict)? = null): Found? {
         val files = files(disc)
         stats.files = files.size
         if (files.isEmpty()) return null
         val found = ArrayList<Candidate>()
+        val verdict = judge ?: { IconShapes.Verdict.UNKNOWN }
 
         // 1. The executable and small icon-named files.
         stats.step = 1
         val boot = bootFile(disc, files)
-        if (boot != null && boot.size in 1..MAX_ELF) scanFile(disc, boot, "${boot.name} (executable)", found)
+        if (boot != null && boot.size in 1..MAX_ELF) scanFile(disc, boot, "${boot.name} (executable)", found, verdict)
         for (f in files) {
             if (f === boot || f.size !in 20..(2L shl 20) || !iconNamed(f.name)) continue
             val b = disc.readBytes(f.lba * DiscImage.SECTOR, f.size.toInt())
-            collect(b, 0, b.size, f.name, found)
+            collect(b, 0, b.size, f.name, found, verdict)
         }
-        best(found)?.let { return Found(it.bytes, it.where) }
+        best(found)?.let { return Found(it.bytes, it.where, it.verdict) }
 
         // 2. Archives: their heads and tails, then every entry their tables list.
         stats.step = 2
@@ -82,7 +87,7 @@ object DiscIcons {
         val tables = ArrayList<Pair<DiscFile, LongArray>>()
         for (f in archives) {
             val head = disc.readBytes(f.lba * DiscImage.SECTOR, f.size.coerceAtMost(HEAD.toLong()).toInt())
-            collect(head, 0, head.size, f.name, found)
+            collect(head, 0, head.size, f.name, found, verdict)
             tables += f to entriesIn(head, f.size)
             if (f.size > HEAD + TAIL) {
                 val tailPos = f.size - TAIL
@@ -96,7 +101,7 @@ object DiscIcons {
                 tables += f to entriesIn(b, f.size)
             }
         }
-        best(found)?.let { return Found(it.bytes, it.where) }
+        best(found)?.let { return Found(it.bytes, it.where, it.verdict) }
 
         for ((f, offsets) in tables) {
             for (off in offsets) {
@@ -109,15 +114,13 @@ object DiscIcons {
                 val vertices = le32(head, 16).toInt()
                 val want = (20L + vertices.toLong() * (shapes * 8 + 16) + 96 * 1024).coerceAtMost(f.size - off).toInt()
                 val b = disc.readBytes(at, want)
-                collect(b, 0, 4, "${f.name} +0x${off.toString(16)}", found)
+                collect(b, 0, 4, "${f.name} +0x${off.toString(16)}", found, verdict)
             }
-            best(found)?.let { return Found(it.bytes, it.where) }
+            best(found)?.let { return Found(it.bytes, it.where, it.verdict) }
         }
         stats.step = 3
         return null
     }
-
-    // ---- the file system -----------------------------------------------------------------
 
     private fun files(disc: DiscImage): List<DiscFile> {
         val out = ArrayList<DiscFile>()
@@ -184,11 +187,9 @@ object DiscIcons {
     private fun iconNamed(name: String) = name.endsWith(".ICO") || name.endsWith(".ICN") || "ICON" in name ||
         (name.endsWith(".SYS") && name != "SYSTEM.CNF")
 
-    // ---- icons in bytes ------------------------------------------------------------------
-
     /** Every icon in [f], a window at a time, so a 40 MB executable is never in memory whole. The
      *  windows overlap by more than the largest icon, so none is cut in two. */
-    private fun scanFile(disc: DiscImage, f: DiscFile, where: String, out: MutableList<Candidate>) {
+    private fun scanFile(disc: DiscImage, f: DiscFile, where: String, out: MutableList<Candidate>, verdict: (ByteArray) -> IconShapes.Verdict) {
         val window = 8 shl 20
         val overlap = 2 shl 20
         var pos = 0L
@@ -196,15 +197,18 @@ object DiscIcons {
             val length = (f.size - pos).coerceAtMost(window.toLong()).toInt()
             val b = disc.readBytes(f.lba * DiscImage.SECTOR + pos, length)
             val last = pos + length >= f.size
-            collect(b, 0, if (last) b.size else b.size - overlap, where, out, base = pos)
+            collect(b, 0, if (last) b.size else b.size - overlap, where, out, verdict, base = pos)
             if (last) break
             pos += window - overlap
         }
     }
 
-    /** Every whole icon starting in b[from until to] (4-byte aligned), added to [out]; [base] is
-     *  where b starts in its file, for saying where each was. */
-    private fun collect(b: ByteArray, from: Int, to: Int, where: String, out: MutableList<Candidate>, base: Long = 0) {
+    /** Every whole icon starting in b[from until to] (4-byte aligned), added to [out] with its
+     *  [verdict]; [base] is where b starts in its file, for saying where each was. */
+    private fun collect(
+        b: ByteArray, from: Int, to: Int, where: String, out: MutableList<Candidate>,
+        verdict: (ByteArray) -> IconShapes.Verdict, base: Long = 0,
+    ) {
         var o = from - from % 4
         while (o < to && o + 20 <= b.size) {
             if (b[o].toInt() == 0 && b[o + 1].toInt() == 0 && b[o + 2].toInt() == 1 && b[o + 3].toInt() == 0) {
@@ -214,7 +218,7 @@ object DiscIcons {
                     val icon = Ps2Icon.parse(bytes)
                     if (icon != null && !isNetworkIcon(bytes)) {
                         val place = if (base + o == 0L) where else "$where +0x${(base + o).toString(16)}"
-                        out += Candidate(bytes, place, icon.vertexCount.toLong() * (1 + icon.shapeCount))
+                        out += Candidate(bytes, place, icon.vertexCount.toLong() * (1 + icon.shapeCount), verdict(bytes))
                     }
                     o += (length + 3) and 3.inv()
                     continue
@@ -224,7 +228,10 @@ object DiscIcons {
         }
     }
 
-    private fun best(found: List<Candidate>) = found.maxByOrNull { it.score }
+    /** The biggest of the game's own icons, else the biggest not known to be another game's. */
+    private fun best(found: List<Candidate>) =
+        found.filter { it.verdict == IconShapes.Verdict.OWN }.maxByOrNull { it.score }
+            ?: found.filter { it.verdict == IconShapes.Verdict.UNKNOWN }.maxByOrNull { it.score }
 
     private fun isNetworkIcon(b: ByteArray): Boolean {
         if (b.size != SYS_NET_LENGTH) return false
@@ -270,8 +277,6 @@ object DiscIcons {
         if (p > b.size) return -1
         return (p - o).toInt()
     }
-
-    // ---- tables of contents --------------------------------------------------------------
 
     /**
      * Where entries of a file of [fileSize] bytes may start, going by any table of offsets in [b]:
