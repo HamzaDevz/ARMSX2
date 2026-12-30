@@ -82,6 +82,7 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug|Devel|MinSizeRel|RelWithDebInfo|Release")
 	set(CMAKE_BUILD_TYPE Devel)
 	message(STATUS "BuildType set to ${CMAKE_BUILD_TYPE} by default")
 endif()
+
 # Add Devel build type
 set(CMAKE_C_FLAGS_DEVEL "${CMAKE_C_FLAGS_RELWITHDEBINFO}"
 	CACHE STRING "Flags used by the C compiler during development builds" FORCE)
@@ -389,16 +390,18 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 	list(APPEND DEFAULT_WARNINGS -Wno-attributes)
 endif()
 
-if (USE_PGO_GENERATE OR USE_PGO_OPTIMIZE)
+set(ARMSX2_LINUX_PGO_FLAG "")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ARCH_ARM64 AND
+   CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+	include(LinuxPGO)
+elseif(USE_PGO_GENERATE OR USE_PGO_OPTIMIZE)
 	add_compile_options("-fprofile-dir=${CMAKE_SOURCE_DIR}/profile")
-endif()
-
-if (USE_PGO_GENERATE)
-	add_compile_options(-fprofile-generate)
-endif()
-
-if(USE_PGO_OPTIMIZE)
-	add_compile_options(-fprofile-use)
+	if(USE_PGO_GENERATE)
+		add_compile_options(-fprofile-generate)
+	endif()
+	if(USE_PGO_OPTIMIZE)
+		add_compile_options(-fprofile-use)
+	endif()
 endif()
 
 list(APPEND PCSX2_DEFS

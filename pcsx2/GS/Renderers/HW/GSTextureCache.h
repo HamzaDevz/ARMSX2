@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "GS/Renderers/HW/GSDepthWindow.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/Common/GSFastList.h"
 #include "GS/Renderers/Common/GSDirtyRect.h"
@@ -12,6 +13,7 @@
 
 #include <array>
 #include <deque>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <limits>
@@ -22,10 +24,6 @@ struct Plan;
 }
 
 class GSHwHack;
-
-// Only for debugging. Reads back every target to local memory after drawing, effectively
-// disabling caching between draws.
-//#define DISABLE_HW_TEXTURE_CACHE
 
 class GSTextureCache
 {
@@ -59,6 +57,10 @@ public:
 		u32 bp = 0;
 		u32 bw = 0;
 	};
+
+	/// The range of depths drawn into the 32-bit depth buffer at a page, from which its texture's depth base is chosen.
+	/// Kept by address: many games' depth targets are made anew every frame.
+	GSDepthWindow& DepthWindowAt(u32 bp) { return m_depth_windows[(bp / GS_BLOCKS_PER_PAGE) % GS_MAX_PAGES]; }
 
 	/// Held pages made, materialised and dropped (MaterialiseHeldPages), for tests.
 	struct HeldStats
@@ -121,15 +123,8 @@ public:
 		/// Returns the rectangle relative to the texture base pointer that the region occupies.
 		GSVector4i GetRect(int tw, int th) const;
 
-		/// When TW/TH is less than the extents covered by the region ("fixed tex0"), returns the offset
-		/// which should be applied to any coordinates to relocate them to the actual region.
-		GSVector4i GetOffset(int tw, int th) const;
-
 		/// Reduces the range of texels relative to the specified mipmap level.
 		SourceRegion AdjustForMipmap(u32 level) const;
-
-		/// Adjusts the texture base pointer and block width relative to the region.
-		void AdjustTEX0(GIFRegTEX0* TEX0) const;
 
 		/// Creates a new source region based on the CLAMP register.
 		static SourceRegion Create(GIFRegTEX0 TEX0, GIFRegCLAMP CLAMP);
@@ -147,11 +142,11 @@ public:
 
 		HashCacheKey();
 
-		/// `raw_blocks` lets a paletted window (T8, T4, T8H, T4HL, T4HH) at least one block in each direction
-		/// be hashed from the bytes of its blocks in local memory instead of from the texels they unswizzle
-		/// to. Windows with the same raw bytes have the same texels, so it works as a cache key without an
-		/// unswizzle. It is not the texel hash that names texture pack files and upscaler results, so lookups
-		/// for those pass false.
+		/// `raw_blocks` lets a window of any format, at least one block in each direction, be keyed by the
+		/// identities of its blocks in local memory (GSBlockId) instead of by the texels they unswizzle to.
+		/// Windows with the same blocks, starting at the same place inside the first, have the same texels, so it
+		/// works as a cache key without an unswizzle. It is not the texel hash that names texture pack files and
+		/// upscaler results, so lookups for those pass false.
 		static HashCacheKey Create(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const u32* clut, const GSVector2i* lod, SourceRegion region, bool raw_blocks);
 
 		HashCacheKey WithRemovedCLUTHash() const;
@@ -180,6 +175,9 @@ public:
 		/// The texture is an upscale the texture upscaler generated, not a texture pack's.
 		bool generated = false;
 
+		/// The level of the replacement that stands for this texture's first one, when it was made for a larger level.
+		u8 replacement_first_level = 0;
+
 		/// The guest's own texels, uploaded the first time a draw reads this texture as colours
 		/// (GetNativeTexture). Owned by the entry; null until then and for any other entry.
 		GSTexture* native = nullptr;
@@ -202,10 +200,14 @@ public:
 		u64 mismatches = 0; ///< Of those, how many differed.
 		u64 sweeps = 0; ///< Frame boundaries at which the pages of local memory were hashed.
 		u64 missed_writers = 0; ///< Pages whose bytes changed between two sweeps with no mark in between.
+		u64 wrong_fills = 0; ///< Pages that did not hold the word a fill was known to have left in them.
 	};
 
-	/// A 64-bit hash for each 256-byte block of local memory, kept valid by the hash-dirty bitmap of
-	/// GSLocalMemory (see HashCacheKey::Create). Defined in the .cpp.
+	/// The block hash cache: a 64-bit hash for each 256-byte block of local memory. A window keyed by its blocks
+	/// (see HashCacheKey::Create) is keyed from these, unless its format shares its words with other data; then
+	/// its blocks are hashed every time. A block is hashed again only when its hash-dirty bit in GSLocalMemory is
+	/// set, so a window looked up last frame costs only the blocks written since. This relies on every writer of
+	/// local memory setting those marks, on every backend. Defined in the .cpp.
 	struct BlockHashCache;
 
 	/// What the block hash cache did, over every cache of the process.
@@ -213,7 +215,7 @@ public:
 	{
 		u64 levels = 0; ///< Texture levels keyed through the cache.
 		u64 blocks = 0; ///< Blocks of those levels.
-		u64 rehashed = 0; ///< Of those, how many had to be hashed (their hash-dirty bit was set), or were masked H-format blocks.
+		u64 rehashed = 0; ///< Of those, how many had to be hashed: their hash-dirty bit was set, or the format is an H or 24-bit one.
 	};
 
 	/// What -verify-block-hash found. Totals over every cache of the process.
@@ -222,9 +224,8 @@ public:
 		u64 levels = 0; ///< Levels whose cached block hashes were each compared with a fresh hash.
 		u64 blocks = 0; ///< Blocks compared.
 		u64 stale_blocks = 0; ///< Of those, how many cached hashes differed: a store into local memory that was not marked.
-		u64 lookups = 0; ///< Keys whose cached form was compared with the form without the cache.
-		u64 extra_misses = 0; ///< Lookups where two windows had one key without the cache and two with it: a hit lost.
-		u64 false_hits = 0; ///< Lookups where two windows had one key with the cache and two without it: a wrong texture.
+		u64 lookups = 0; ///< Keys made through the cache and compared with the key made without it.
+		u64 mismatches = 0; ///< Of those, how many differed.
 	};
 
 	class Surface : public GSAlignedClass<32>
@@ -299,6 +300,8 @@ public:
 
 		bool Inside(u32 bp, u32 bw, u32 psm, const GSVector4i& rect) const;
 		bool Overlaps(u32 bp, u32 bw, u32 psm, const GSVector4i& rect) const;
+		/// The same with another last block than the surface's own.
+		bool OverlapsUpTo(u32 end_block, u32 bp, u32 bw, u32 psm, const GSVector4i& rect) const;
 	};
 
 	struct PaletteKey
@@ -349,11 +352,43 @@ public:
 		bool operator()(const PaletteKey& lhs, const PaletteKey& rhs) const;
 	};
 
+	/// The temporary depth buffer is laid out as the colour target: pixel p of a draw's frame and depth buffer is at
+	/// rt_pos + p in it, and at z_pos + p in the depth target it stands in for.
+	struct TempZLayout
+	{
+		GSVector2i z_pos;
+		GSVector2i rt_pos;
+
+		/// A rectangle of the temporary buffer, in the depth target.
+		GSVector4i ToDepthTarget(const GSVector4i& r) const
+		{
+			return r + GSVector4i(z_pos.x - rt_pos.x, z_pos.y - rt_pos.y).xyxy();
+		}
+		/// The device pixels of a rectangle of the depth target, in both textures. Pixels it covers only in part are included.
+		/// The two rectangles have the same size, so a copy between them does not stretch.
+		struct Pixels
+		{
+			GSVector4i depth_target;
+			GSVector4i temporary;
+		};
+		Pixels ToPixels(const GSVector4i& r, float scale) const
+		{
+			const GSVector4 scaled = GSVector4(r) * scale;
+			const GSVector4i pixels(scaled.blend32<0xc>(scaled.ceil()));
+			return {pixels, pixels - GSVector4i(GSVector4(ToDepthTarget(GSVector4i::zero())) * scale)};
+		}
+	};
+
 	struct TempZAddress
 	{
 		u32 ZBP;
-		int offset;
-		int rt_offset;
+		int offset; ///< pages from the depth target's start to ZBUF
+		int rt_offset; ///< pages from the colour target's start to FRAME
+		GSVector2i size; ///< unscaled, as Target::m_unscaled_size
+		TempZLayout layout; ///< of the draw it was made for
+		/// The part of the depth target the buffer stands in for: what was copied in, and what lay past the target's edge
+		/// then. The rest of the buffer never held the target's depth.
+		GSVector4i area;
 		GSVector4i rect_since;
 	};
 
@@ -393,7 +428,14 @@ public:
 		bool m_rt_alpha_scale = false;
 		bool m_downscaled = false;
 		bool m_from_deferred_scratch = false;
+		/// Plain scratch copies drawn into the target with no other draw between them (GSRendererHW::TryDeferScratchCopy).
 		u8 m_scratch_copy_streak = 0;
+		/// After so many, a copy that covers the target or has another buffer width retires it.
+		static constexpr u8 COPIES_TO_RETIRE = 2;
+		/// After so many, any copy does. They have to come in one frame (IncAge): a picture that has a corner updated once a
+		/// frame is no scratch slot. The target is read back when it goes, so the run is long enough to be worth that wait.
+		/// One with rows of several buffer widths (m_drawn_width) goes without a readback.
+		static constexpr u8 SMALL_COPIES_TO_RETIRE = 16;
 		u64 m_last_draw = 0;
 
 		bool m_is_frame = false;
@@ -411,6 +453,11 @@ public:
 		u32 m_end_of_valid = 0;
 		bool m_end_of_valid_known = false;
 		GSVector4i m_drawn_since_read{};
+		int m_read_frame = -1; ///< the last frame in which a read brought pixels of it into local memory
+		GSVector4i m_read_rect{}; ///< around all that the reads of that frame brought in
+		/// The buffer width m_drawn_since_read was drawn with, 0 when there were several. Rows drawn with another width than the
+		/// target has now belong to other pages than a readback writes them to.
+		u32 m_drawn_width = 0;
 		int readbacks_since_draw = 0;
 		/// The rectangle of the first read since the target was last drawn (GSTextureCache::StashRead).
 		GSVector4i m_first_read_rect = GSVector4i::zero();
@@ -434,7 +481,7 @@ public:
 		u32 EndBlockOfValid();
 
 		void ScaleRTAlpha();
-		void UnscaleRTAlpha();
+		bool UnscaleRTAlpha();
 
 		/// Devbuild tripwire for m_alpha_known drifting away from m_alpha_min/max. Cheap, and a
 		/// no-op outside devbuilds.
@@ -455,10 +502,10 @@ public:
 			return {m_texture ? m_texture->GetLease() : 0, m_TEX0.U32[0] & 0x3ffffffu};
 		}
 
-		void Update(bool cannot_scale = false);
+		bool Update(bool cannot_scale = false);
 
 		/// Updates the target, if the dirty area intersects with the specified rectangle.
-		void UpdateIfDirtyIntersects(const GSVector4i& rc);
+		bool UpdateIfDirtyIntersects(const GSVector4i& rc);
 
 		/// Updates the valid alpha flag, based on PSM and fbmsk.
 		void UpdateValidChannels(u32 psm, u32 fbmsk);
@@ -520,7 +567,6 @@ public:
 
 		__fi bool CanPreload() const { return CanPreloadTextureSize(m_TEX0.TW, m_TEX0.TH); }
 		__fi bool IsFromTarget() const { return m_target; }
-		bool IsPaletteFormat() const;
 
 		__fi const SourceRegion& GetRegion() const { return m_region; }
 		__fi GSVector2i GetRegionSize() const { return m_region.GetSize(m_unscaled_size.x, m_unscaled_size.y); }
@@ -667,7 +713,7 @@ public:
 protected:
 	PaletteMap m_palette_map;
 	SourceMap m_src;
-	u64 m_source_memory_usage = 0;
+	u64 m_source_memory_usage = 0; ///< The textures the sources own, copies of a target's included, and the palettes.
 	HashCacheMap m_hash_cache;
 	u64 m_hash_cache_memory_usage = 0;
 	u64 m_hash_cache_replacement_memory_usage = 0;
@@ -689,7 +735,6 @@ protected:
 		u64 tex0[HASH_MEMO_MAX_LEVELS]; ///< Per level, the TEX0 bits the hash reads.
 		u32 levels; ///< Number of levels hashed. 0 in an empty entry.
 		bool raw_blocks; ///< The hash was allowed to read raw blocks (HashCacheKey::Create), which is a different hash.
-		bool block_hash_cache; ///< The raw levels were keyed through the block hash cache, which is another hash again.
 	};
 	struct HashMemo
 	{
@@ -705,12 +750,11 @@ protected:
 	/// The block hash cache of this texture cache, made at the first lookup that needs it.
 	std::unique_ptr<BlockHashCache> m_block_hash_cache;
 	BlockHashCache& SyncBlockHashCache(GSLocalMemory& mem);
-	static inline bool s_block_hash_cache_enabled = true;
 	static inline bool s_block_hash_verify = false;
 
 	TargetList m_dst[2];
 	FastList<TargetHeightElem> m_target_heights;
-	u64 m_target_memory_usage = 0;
+	u64 m_target_memory_usage = 0; ///< The textures the targets own.
 
 	/// True from a renderer reset until a display lookup first finds a target to present. While
 	/// it holds, nothing the hardware renderer has drawn has reached the screen yet, so a display
@@ -728,6 +772,7 @@ protected:
 	std::unordered_map<SurfaceOffsetKey, SurfaceOffset, SurfaceOffsetKeyHash, SurfaceOffsetKeyEqual> m_surface_offset_cache;
 
 	Source* m_temporary_source = nullptr; // invalidated after the draw
+	std::array<GSDepthWindow, GS_MAX_PAGES> m_depth_windows{};
 	GSTexture* m_temporary_z = nullptr; // invalidated after the draw
 	TempZAddress m_temporary_z_info;
 
@@ -758,9 +803,9 @@ protected:
 		None, // nothing to complete: no read, an asynchronous one, or one served from the stash
 		Pending,
 	};
-	ReadIssue IssueRead(Target* t, const GSVector4i& r, bool force_synchronous, bool pooled, ReadOp& op);
+	ReadIssue IssueRead(Target* t, const GSVector4i& r, bool pooled, ReadOp& op);
 	void CompleteRead(ReadOp& op);
-	void WriteReadPixels(const GIFRegTEX0& TEX0, const GSVector4i& r, const GSVector4i& drc, u32 write_mask,
+	static void WriteReadPixels(GSLocalMemory& mem, const GIFRegTEX0& TEX0, const GSVector4i& r, const GSVector4i& drc, u32 write_mask,
 		bool cpu_convert_rgb5a1, u8* bits, u32 pitch);
 	void FlushReadBatch();
 	std::vector<ReadOp> m_read_batch;
@@ -886,41 +931,64 @@ protected:
 	void RebuildHeldPages();
 	bool AnyHeldPage(u32 bp, u32 bw, u32 psm, const GSVector4i& r) const;
 
-	/// A GPU->CPU copy issued under GSHardwareDownloadMode::Asynchronous, waiting on its fence.
-	struct PendingDownload
+	/// The download of a target's pixels for a late read.
+	struct LateDownload
 	{
 		std::unique_ptr<GSDownloadTexture> texture;
-		GIFRegTEX0 tex0 = {};
-		GSVector4i read_rect = {};
-		GSVector4i target_rect = {};
-		u32 write_mask = 0;
-		u64 queued_frame = 0;
-		bool cpu_convert_rgb5a1 = false;
-		/// Per-page write generations at the time the copy was queued. If any covered page has
-		/// moved on (EE upload / local->local move / synchronous readback) the result is stale
-		/// and must be dropped rather than rolled back into the shadow.
-		std::array<u64, GS_MAX_PAGES> page_generations = {};
+		GIFRegTEX0 TEX0;
+		GSVector4i r;
+		GSVector4i drc;
+		u32 write_mask;
+		bool cpu_convert_rgb5a1;
+	};
+	/// A read of the game's (see GSLateReads) whose pixels are still on their way from the GPU. Its bytes are what local
+	/// memory held at the read, without them.
+	struct LateRead
+	{
+		GSLateReads::Read read;
+		u64 frame = 0;
+		std::vector<LateDownload> downloads;
 	};
 
-	static constexpr size_t MAX_PENDING_DOWNLOADS = 8;
-	/// 1x1 reads are visibility/occlusion queries. Give them a FIXED latency instead of
-	/// whatever the fence happens to deliver, so variable mobile GPU latency cannot turn a
-	/// steady effect into an on/off oscillation.
-	static constexpr u64 VISIBILITY_QUERY_LATENCY_FRAMES = 3;
+	static constexpr size_t MAX_LATE_READS = 64;
 	/// Backends without a real non-blocking completion test (Metal/DX/Null keep the base
-	/// Poll()) would never retire an entry. Force one through after this many frames so the
-	/// pipeline always makes progress — on the GS thread at VSync, never on the EE thread.
-	static constexpr u64 MAX_PENDING_DOWNLOAD_FRAMES = 4;
-	std::deque<PendingDownload> m_pending_downloads;
-	std::vector<std::unique_ptr<GSDownloadTexture>> m_async_download_texture_pool;
+	/// Poll()) would never finish one. Wait for it after this many frames, on the GS thread at VSync.
+	static constexpr u64 MAX_LATE_READ_FRAMES = 4;
+	std::deque<LateRead> m_late_reads;
+	bool m_late_read_open = false; ///< the target reads issued now belong to the last of m_late_reads
+	bool m_target_read = false; ///< what was read since BeginLateRead() has pixels of a target
+	std::unique_ptr<GSLocalMemory> m_late_read_mem; ///< where a finished late read is put together
+	std::vector<std::unique_ptr<GSDownloadTexture>> m_late_download_pool;
 
 	Source* CreateSource(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, Target* t, int x_offset, int y_offset, const GSVector2i* lod, const GSVector4i* src_range, GSTexture* gpu_clut, SourceRegion region, bool force_temporary = false);
 
+	// FastList iterators remain valid until their own entry is erased.
+	struct Preload
+	{
+		struct Trim
+		{
+			Target* target;
+			GSVector4i valid;
+			bool valid_only;
+		};
+		struct Suffix
+		{
+			Target* target;
+			GSDevice::RecycledTexture texture;
+			u32 base;
+			int rows;
+		};
+		std::vector<Suffix> suffixes;
+		std::vector<Trim> trims;
+		std::vector<FastListIterator<Target*>> retire;
+		GSVector2i source_offset = {};
+		int consumed_transfer = -1;
+		bool was_clear = false;
+	};
+	void CommitPreload(Target* dst, Source* src, Preload& preload);
+	bool CombineAlignedInsideTargets(Target* target, Source* src, const Preload* pending);
 	bool PreloadTarget(GIFRegTEX0 TEX0, const GSVector2i& size, const GSVector2i& valid_size, bool is_frame,
-		bool preload, bool preserve_target, const GSVector4i draw_rect, Target* dst, GSTextureCache::Source* src = nullptr);
-
-	// Returns scaled texture size.
-	static GSVector2i ScaleRenderTargetSize(const GSVector2i& sz, float scale);
+		bool preload, bool preserve_target, const GSVector4i draw_rect, Target* dst, GSTextureCache::Source* src, Preload& pending);
 
 	/// Expands a target when the block pointer for a display framebuffer is within another target, but the read offset
 	/// plus the height is larger than the current size of the target.
@@ -928,9 +996,8 @@ protected:
 
 	/// Resizes the download texture if needed.
 	bool PrepareDownloadTexture(u32 width, u32 height, GSTexture::Format format, std::unique_ptr<GSDownloadTexture>* tex);
-	/// Swizzles a completed asynchronous download into the EE-facing shadow of local memory.
-	void ApplyPendingDownload(PendingDownload& download);
 
+	std::optional<HashCacheKey> GetKeyOverOtherLevels(const GIFRegTEXA& TEXA, const u32* clut, const GSVector2i& lod, SourceRegion region);
 	HashCacheEntry* LookupHashCache(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, bool& paltex, const u32* clut, const GSVector2i* lod, SourceRegion region);
 	HashCacheMap::iterator RemoveFromHashCache(HashCacheMap::iterator it);
 	void AgeHashCache();
@@ -965,6 +1032,9 @@ public:
 	/// texture whose native size is `native`, since that is a span starting at 0.
 	static int ScaleNativeToDevice(int native, float scale);
 
+	/// The device size of a target with this unscaled size.
+	static GSVector2i ScaleRenderTargetSize(const GSVector2i& sz, float scale);
+
 	/// A target's unscaled size rounded up so that its device size is exactly scale times it
 	/// (GSTargetSizePolicy.h). Unchanged at 1x and above.
 	static GSVector2i AlignTargetSize(const GSVector2i& size, float scale)
@@ -995,6 +1065,7 @@ public:
 
 	__fi u64 GetHashCacheMemoryUsage() const { return m_hash_cache_memory_usage; }
 	__fi u64 GetHashCacheReplacementMemoryUsage() const { return m_hash_cache_replacement_memory_usage; }
+	void TrimUnusedReplacements();
 	__fi u64 GetTotalHashCacheMemoryUsage() const { return (m_hash_cache_memory_usage + m_hash_cache_replacement_memory_usage); }
 	__fi size_t GetHashCacheEntryCount() const { return m_hash_cache.size(); }
 	__fi u64 GetSourceMemoryUsage() const { return m_source_memory_usage; }
@@ -1008,26 +1079,15 @@ public:
 	static bool IsHashMemoVerify() { return s_hash_memo_verify; }
 	static HashMemoVerifyReport GetHashMemoVerifyReport();
 	/// Hashes every page of `mem` and reports each page whose bytes changed since the previous call while
-	/// its stamp did not, which is a store that was not marked. Call at a frame boundary, on the thread that
-	/// writes `mem`, with no writer in flight.
+	/// its stamp did not, which is a store that was not marked, and each page that does not hold the word
+	/// GSLocalMemory::KnownFill() says it does. Call at a frame boundary, on the thread that writes `mem`,
+	/// with no writer in flight.
 	void VerifyWriteStamps(const GSLocalMemory& mem);
-
-	/// The per-block hash cache. A paletted window keyed from the bytes of its blocks (see
-	/// HashCacheKey::Create) is keyed from a hash of each block's hash. A block is rehashed only when its
-	/// hash-dirty bit in GSLocalMemory is set, so a window looked up last frame costs only the blocks
-	/// written since. This relies on every writer of local memory setting those marks, on every backend.
-	///
-	/// On by default. Off (gsrunner -block-hash-cache off), a window is keyed by one hash of its raw blocks
-	/// with no cache. The two keys differ but group windows identically, so the setting changes no pixel
-	/// and no hit.
-	static void SetBlockHashCacheEnabled(bool enable) { s_block_hash_cache_enabled = enable; }
-	static bool IsBlockHashCacheEnabled() { return s_block_hash_cache_enabled; }
 
 	/// Verify mode for the block hash cache (pcsx2-gsrunner -verify-block-hash), off by default. While on,
 	/// every block of a level keyed through the cache is also hashed afresh and compared with the cached
-	/// hash, and the key is also made without the cache; the two forms must agree on which windows are
-	/// one. The memo of texture hashes is not consulted, so every lookup is checked. Neither changes what
-	/// the renderer does.
+	/// hash, and the key is also made without the cache and must be the same. The memo of texture hashes is
+	/// not consulted, so every lookup is checked. Neither changes what the renderer does.
 	static void SetBlockHashVerify(bool enable);
 	static bool IsBlockHashVerify() { return s_block_hash_verify; }
 	static BlockHashVerifyReport GetBlockHashVerifyReport();
@@ -1072,12 +1132,16 @@ public:
 	/// their blocks the identity of a block of that word, so no lookup reads them to find it. Call after the marks.
 	void NoteBlocksFilled(GSLocalMemory& mem, u32 first_page, u32 count, u32 word);
 
-	void Read(Target* t, const GSVector4i& r, bool force_synchronous = false);
+	void Read(Target* t, const GSVector4i& r);
 	void Read(Source* t, const GSVector4i& r);
-	/// Retires completed asynchronous downloads into the shadow. GS thread, VSync only.
-	void ProcessPendingDownloads();
-	/// Drops every queued asynchronous download (mode change, target flush, reset).
-	void DiscardPendingDownloads();
+	/// Around the InvalidateLocalMem() of a read for GSLateReads. If the EE does not wait for it, the target reads in
+	/// between are only sent off. False: too many are under way.
+	bool BeginLateRead(bool wait);
+	void EndLateRead(GSLateReads::Read&& read);
+	/// Hands the late reads that the GPU has finished to GSLateReads. At a VSync.
+	void PublishLateReads();
+	/// Drops every late read, under way or finished (mode change, target flush, reset).
+	void DiscardLateReads();
 	void RemoveAll(bool sources, bool targets, bool hash_cache);
 	/// Drops what RemoveAll() keeps from the device: the held words, unwritten, and the shared readback
 	/// buffers. For a device that is about to be destroyed.
@@ -1120,7 +1184,7 @@ public:
 	std::shared_ptr<Palette> LookupPaletteObject(const u32* clut, u16 pal, bool need_gs_texture);
 
 	Source* LookupSource(const bool is_color, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const GSVector2i* lod, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color = true, bool req_alpha = true);
-	Source* LookupDepthSource(const bool is_depth, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color = true, bool req_alpha = true, bool palette = false);
+	Source* LookupDepthSource(const bool is_depth, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color = true, bool req_alpha = true, bool palette = false, bool* failed = nullptr);
 
 	/// The cache's generations. An answer remembered at one value holds while the value stands.
 	///  - The source generation moves when the cache changes something that a source lookup which finds its source
@@ -1151,14 +1215,14 @@ public:
 	Source* LookupSourceForDraw(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r,
 		const GSVector2i* lod, bool possible_shuffle, bool linear, const GIFRegFRAME& frame, bool req_color, bool req_alpha);
 
-	/// What the remembered lookups and invalidations did. Check mode (the tests and gsrunner set it) runs the full
+	/// What the remembered lookups and invalidations did. Check mode (only the tests set it) runs the full
 	/// lookup or invalidation wherever the remembered answer would have been taken, and counts every effect it had
 	/// that the remembered answer would have left out.
 	struct MemoStats
 	{
 		u64 lookups, hits;
-		u64 miss_gen, miss_key, miss_rect, miss_source, miss_list, miss_palette, miss_page;
-		u64 ivm_calls, ivm_skips, ivmt_calls, ivmt_skips;
+		u64 miss_rect, miss_page;
+		u64 ivm_skips, ivmt_skips;
 		u64 checked, pointer_diffs, moved_gen, moved_source, moved_targets, moved_held;
 		u64 ivm_checked, ivm_moved, ivmt_checked, ivmt_moved;
 	};
@@ -1166,7 +1230,7 @@ public:
 	static inline MemoStats s_memo_stats{};
 
 	Target* FindTargetOverlap(Target* target, int type, int psm);
-	void CombineAlignedInsideTargets(Target* target, GSTextureCache::Source* src = nullptr);
+	bool CombineAlignedInsideTargets(Target* target, GSTextureCache::Source* src = nullptr);
 
 private:
 	/// The blocks of local memory one write touched: one bit per block, by block address, in pages of 32. A
@@ -1203,9 +1267,10 @@ public:
 
 	/// `held` is the target of the other type the draw already holds: its depth target for a colour lookup, its
 	/// colour target for a depth lookup. The lookup may convert from it but never deletes it.
+	/// A null result with *failed set is an error, not a cache miss.
 	Target* LookupDrawTarget(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, int type, bool used = true, u32 fbmask = 0,
 		bool preload = GSConfig.PreloadFrameWithGSData, bool preserve_rgb = true, bool preserve_alpha = true,
-		const GSVector4i draw_rc = GSVector4i::zero(), bool is_shuffle = false, bool possible_clear = false, bool preserve_scale = false, GSTextureCache::Source* src = nullptr, GSTextureCache::Target* held = nullptr, int offset = -1);
+		const GSVector4i draw_rc = GSVector4i::zero(), bool is_shuffle = false, bool possible_clear = false, bool preserve_scale = false, GSTextureCache::Source* src = nullptr, GSTextureCache::Target* held = nullptr, int offset = -1, bool* failed = nullptr);
 	/// The target LookupDrawTarget's walk would return from the front of its list with nothing done to the
 	/// cache but three writes to that target, or null. See the definition for the conditions.
 	Target* FrontDrawTarget(const GIFRegTEX0& TEX0, float scale, int type, bool preserve_target, const GSVector4i& draw_rect) const;
@@ -1216,7 +1281,7 @@ public:
 	/// The walk behind LookupDrawTarget.
 		Target* LookupDrawTargetWalk(GIFRegTEX0 TEX0, const GSVector2i& size, float scale, int type, bool used, u32 fbmask,
 		bool preload, bool preserve_rgb, bool preserve_alpha,
-		const GSVector4i draw_rc, bool is_shuffle, bool possible_clear, bool preserve_scale, GSTextureCache::Source* src, GSTextureCache::Target* held, int offset);
+		const GSVector4i draw_rc, bool is_shuffle, bool possible_clear, bool preserve_scale, GSTextureCache::Source* src, GSTextureCache::Target* held, int offset, bool* failed = nullptr);
 	/// True if no page the post-draw source walks of InvalidateVideoMem visit holds a source.
 	bool NoSourceUnderWrite(const GSOffset& off, const GSVector4i& rect, u32 start_bp, u32 end_bp) const;
 
@@ -1225,7 +1290,7 @@ public:
 	Target* GetExactTarget(u32 BP, u32 BW, int type, u32 end_bp);
 	Target* GetTargetWithSharedBits(u32 BP, u32 PSM) const;
 	Target* FindOverlappingTarget(GSTextureCache::Target* target) const;
-	Target* FindOverlappingTarget(u32 BP, u32 end_bp) const;
+	Target* FindOverlappingTarget(u32 BP, u32 end_bp, const Target* ignore = nullptr) const;
 	Target* FindOverlappingTarget(u32 BP, u32 BW, u32 PSM, GSVector4i rc) const;
 
 	GSVector2i GetTargetSize(u32 bp, u32 fbw, u32 psm, s32 min_width, s32 min_height, bool can_expand = true);
@@ -1243,8 +1308,7 @@ public:
 	void InvalidateVideoMemSubTarget(GSTextureCache::Target* rt);
 	void RemoveTarget(Target* t);
 	void InvalidateVideoMem(const GSOffset& off, const GSVector4i& r, bool target = true);
-	void InvalidateLocalMem(const GSOffset& off, const GSVector4i& r, bool full_flush = false,
-		bool force_synchronous = false);
+	bool InvalidateLocalMem(const GSOffset& off, const GSVector4i& r, bool full_flush = false);
 
 	/// Removes any sources which point to the specified target, except `keep`, the source a draw holds: when made from
 	/// `t` it stops pointing at `t` and keeps the texture it reads, taking `t`'s when it shares it, so that the draw can
@@ -1259,6 +1323,9 @@ public:
 	/// When `src` shares `t`'s texture, it takes the texture for its own (no longer direct or shared), and the caller
 	/// must not recycle it with `t`. A source with a texture of its own keeps it. Returns whether the texture was taken.
 	static bool SourceTakesTargetTexture(Source* src, const Target* t);
+	/// Makes the texture `src` shares, which a target owned, the source's own (no longer direct or shared), and moves
+	/// its bytes from the targets' count to the sources'.
+	static void GiveTextureToSource(Source* src);
 
 	/// True when s is the draw-scoped temporary source that InvalidateTemporarySource() will delete.
 	bool IsTemporarySource(const Source* s) const { return s && s == m_temporary_source; }
@@ -1314,6 +1381,12 @@ public:
 	bool PageMove(u32 SBP, u32 DBP, u32 BW, u32 PSM, int sx, int sy, int dx, int dy, int w, int h);
 	void CopyPages(Target* src, u32 sbw, u32 src_offset, Target* dst, u32 dbw, u32 dst_offset, u32 num_pages,
 		ShaderConvert shader = ShaderConvert::COPY);
+	/// Draws the channels a colour target does not hold into it from local memory, which has them, and marks them valid.
+	/// A move on the GPU reads whole pixels, and can write a channel in a part of the target only.
+	bool LoadMissingChannels(Target* t);
+	/// What a move on the GPU into rect of dst changes besides its pixels: that area is valid and newer than local memory,
+	/// and the textures made from it are stale. rect is in the target's pixels.
+	void NoteMovedInto(Target* dst, const GSVector4i& rect);
 
 	void IncAge();
 
@@ -1324,7 +1397,6 @@ public:
 
 	void AttachPaletteToSource(Source* s, u16 pal, bool need_gs_texture, bool update_alpha_minmax);
 	void AttachPaletteToSource(Source* s, GSTexture* gpu_clut);
-	SurfaceOffset ComputeSurfaceOffset(const GSOffset& off, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const uint32_t bp, const uint32_t bw, const uint32_t psm, const GSVector4i& r, const Target* t);
 	SurfaceOffset ComputeSurfaceOffset(const SurfaceOffsetKey& sok);
 
@@ -1333,14 +1405,19 @@ public:
 	void SetTemporaryZ(GSTexture* temp_z);
 	GSTexture* GetTemporaryZ();
 	TempZAddress GetTemporaryZInfo();
-	void SetTemporaryZInfo(u32 address, u32 offset, u32 rt_offset);
+	void SetTemporaryZInfo(u32 address, int offset, int rt_offset, const GSVector2i& size, const TempZLayout& layout, const GSVector4i& area);
 	void SetTemporaryZInfo(TempZAddress address_info);
 	/// Invalidates a temporary Z, a partial copy only created from the current DS for the current draw when Z is not offset but RT is.
 	void InvalidateTemporaryZ();
+	/// Gives the temporary depth buffer the size of the depth target. What it holds stays in its place.
+	void ResizeTemporaryZ(const Target* ds);
+	/// Copies `rect` of the depth target back from the temporary depth buffer, as far as the buffer stands in for it.
+	void CopyBackTemporaryZ(Target* ds, const TempZLayout& layout, const GSVector4i& rect);
 
 	/// Injects a texture into the hash cache, by using GSTexture::Swap(), transitively applying to all sources. Ownership of tex is transferred.
 	/// generated says it is an upscale made by the texture upscaler rather than a pack texture.
-	void InjectHashCacheTexture(const HashCacheKey& key, GSTexture* tex, const std::pair<u8, u8>& alpha_minmax, bool generated);
+	void InjectHashCacheTexture(const HashCacheKey& key, GSTexture* tex, const std::pair<u8, u8>& alpha_minmax, bool generated,
+		u8 first_level = 0);
 
 	/// The unscaled texture for a source whose hash cache texture is a generated upscale, for a draw
 	/// that reads texels as colours (GSTexelAddressedDraw.h). It is uploaded from guest memory on

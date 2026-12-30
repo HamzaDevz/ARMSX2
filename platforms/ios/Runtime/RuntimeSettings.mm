@@ -157,28 +157,30 @@ bool ARMSX2GetConfiguredFastBoot()
         Host::GetBaseBoolSettingValue("EmuCore", "EnableFastBoot", false));
 }
 
-// Resolves fast boot for an ISO that is about to boot. A per-game EmuCore/EnableFastBoot in the
-// game's settings INI takes precedence, otherwise the configured global value is used. Global
-// settings are never mutated, so a per-game override cannot leak into the global configuration.
-bool ARMSX2ResolveFastBootForISO(const std::string& isoPath)
+// Resolves what an ISO's own settings INI says about its boot: EmuCore/EnableFastBoot, else the
+// configured global value, and the BIOS, empty without one or when its file is gone. The core loads the
+// BIOS before it reads those settings, so it has to be told before the boot. Global settings are never
+// mutated, so a per-game override cannot leak into the global configuration.
+ARMSX2BootSettings ARMSX2ResolveBootSettingsForISO(const std::string& isoPath)
 {
-    const bool globalFastBoot = ARMSX2GetConfiguredFastBoot();
+    ARMSX2BootSettings boot{ARMSX2GetConfiguredFastBoot(), {}};
     if (isoPath.empty())
-        return globalFastBoot;
+        return boot;
 
     GameList::Entry entry;
     if (!GameList::PopulateEntryFromPath(isoPath, &entry) || entry.crc == 0)
-        return globalFastBoot;
+        return boot;
 
     const std::string serial = (entry.type == GameList::EntryType::ELF) ? std::string() : entry.serial;
     INISettingsInterface si(ARMSX2PerGameSettingsPath(serial, entry.crc));
     if (!si.Load())
-        return globalFastBoot;
+        return boot;
 
-    if (si.ContainsValue("EmuCore", "EnableFastBoot"))
-        return si.GetBoolValue("EmuCore", "EnableFastBoot", globalFastBoot);
-
-    return globalFastBoot;
+    boot.fast_boot = si.GetBoolValue("EmuCore", "EnableFastBoot", boot.fast_boot);
+    const std::string bios = si.GetStringValue("Filenames", "BIOS", "");
+    if (!bios.empty() && FileSystem::FileExists(Path::Combine(EmuFolders::Bios, bios).c_str()))
+        boot.bios = bios;
+    return boot;
 }
 
 int ARMSX2GetIOSMajorVersion()
@@ -527,8 +529,8 @@ void ARMSX2ApplyIOSOsdPresetFromConfig(const char* reason)
     int position = Host::GetBaseIntSettingValue("EmuCore/GS", "OsdPerformancePos", static_cast<int>(OsdOverlayPos::TopRight));
     if (position == static_cast<int>(OsdOverlayPos::TopCenter))
         position = static_cast<int>(OsdOverlayPos::TopRight);
-    // Not mirrored per frame like the flags above, so it has to be pushed, but not from here: this
-    // has no thread hop and one caller is the UIKit thread, where MTGS::RunOnGSThread asserts. The
-    // only call site that runs after the GS opens pushes it there.
+    // Not mirrored per frame like the flags above, so it has to be pushed, but not from here: one
+    // caller is the UIKit thread, and MTGS::ApplySettings is for the VM thread. The only call site
+    // that runs after the GS opens pushes it there.
     EmuConfig.GS.OsdPerformancePos = static_cast<OsdOverlayPos>(position);
 }

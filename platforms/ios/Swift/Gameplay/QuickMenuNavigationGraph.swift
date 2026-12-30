@@ -11,6 +11,8 @@ struct QuickMenuNavigationGraph {
     let hidesPadLayoutEditorForController: Bool
     let layoutDirection: LayoutDirection
     let twoColumns: Bool
+    /// The graphics capture row, or its card's buttons, right under Report a Problem.
+    var captureTargets: [String] = []
 
     enum ControllerTargetID {
         static let stop = "quick-menu.stop"
@@ -24,9 +26,15 @@ struct QuickMenuNavigationGraph {
         static let gameController = "quick-menu.game-controller"
         static let controllerSkin = "quick-menu.controller-skin"
         static let editPadLayout = "quick-menu.edit-pad-layout"
+        static let macroStudio = "quick-menu.macro-studio"
         static let saveStates = "quick-menu.save-states"
         static let shaders = "quick-menu.shaders"
+        static let screenshot = "quick-menu.screenshot"
         static let reportProblem = "quick-menu.report-problem"
+        static let graphicsCapture = "quick-menu.graphics-capture"
+        static let captureReport = "quick-menu.graphics-capture.report"
+        static let captureKeep = "quick-menu.graphics-capture.keep"
+        static let captureShare = "quick-menu.graphics-capture.share"
         static let changeDisc = "quick-menu.change-disc"
         static let retroAchievements = "quick-menu.retro-achievements"
         static let cheats = "quick-menu.cheats"
@@ -47,6 +55,7 @@ struct QuickMenuNavigationGraph {
         if gameMenuAvailable { rows.append(ControllerTargetID.perGame) }
         rows.append(ControllerTargetID.controllerSkin)
         if !hidesPadLayoutEditorForController { rows.append(ControllerTargetID.editPadLayout) }
+        if vmMenuAvailable { rows.append(ControllerTargetID.macroStudio) }
         return rows
     }
 
@@ -111,7 +120,9 @@ struct QuickMenuNavigationGraph {
             ])
         }
         if shaderChainAvailable { order.append(ControllerTargetID.shaders) }
+        if vmMenuAvailable { order.append(ControllerTargetID.screenshot) }
         order.append(ControllerTargetID.reportProblem)
+        order.append(contentsOf: captureTargets)
         if vmMenuAvailable { order.append(ControllerTargetID.resetROM) }
         if gameMenuAvailable { order.append(ControllerTargetID.clearCache) }
         order.append(contentsOf: [
@@ -191,6 +202,7 @@ struct QuickMenuNavigationGraph {
         if gameMenuAvailable { contentOrder.append(perGame) }
         contentOrder.append(controllerSkin)
         if !hidesPadLayoutEditorForController { contentOrder.append(editPad) }
+        if vmMenuAvailable { contentOrder.append(ControllerTargetID.macroStudio) }
         if gameMenuAvailable { contentOrder.append(gameController) }
         if gameMenuAvailable || vmMenuAvailable {
             contentOrder.append(saveStates)
@@ -200,7 +212,9 @@ struct QuickMenuNavigationGraph {
             contentOrder.append(contentsOf: [achievements, cheats])
         }
         if shaderChainAvailable { contentOrder.append(shaders) }
+        if vmMenuAvailable { contentOrder.append(ControllerTargetID.screenshot) }
         contentOrder.append(reportProblem)
+        contentOrder.append(contentsOf: captureTargets)
         if vmMenuAvailable { contentOrder.append(resetROM) }
         if gameMenuAvailable { contentOrder.append(clearCache) }
         contentOrder.append(backToMenu)
@@ -232,6 +246,7 @@ struct QuickMenuNavigationGraph {
         if gameMenuAvailable { leftColumn.append(perGame) }
         leftColumn.append(controllerSkin)
         if !hidesPadLayoutEditorForController { leftColumn.append(editPad) }
+        if vmMenuAvailable { leftColumn.append(ControllerTargetID.macroStudio) }
 
         var rightColumn = [resume]
         if gameMenuAvailable { rightColumn.append(gameController) }
@@ -243,7 +258,9 @@ struct QuickMenuNavigationGraph {
             rightColumn.append(contentsOf: [achievements, cheats])
         }
         if shaderChainAvailable { rightColumn.append(shaders) }
+        if vmMenuAvailable { rightColumn.append(ControllerTargetID.screenshot) }
         rightColumn.append(reportProblem)
+        rightColumn.append(contentsOf: captureTargets)
         if vmMenuAvailable { rightColumn.append(resetROM) }
         if gameMenuAvailable { rightColumn.append(clearCache) }
         rightColumn.append(backToMenu)
@@ -280,23 +297,12 @@ struct QuickMenuNavigationGraph {
         appendVerticalLinks(rightColumn)
 
         let available = Set(leftColumn + rightColumn)
-        // Shaders sits in the right column ahead of Report, so everything below it moves down one row.
-        let horizontalPairs = [
-            (stop, resume),
-            (osd, gameController),
-            (virtualPad, saveStates),
-            (fullScreen, changeDisc),
-            (hideMenu, achievements),
-            (speed, cheats),
-        ] + (shaderChainAvailable ? [
-            (perGame, shaders),
-            (controllerSkin, reportProblem),
-            (editPad, resetROM),
-        ] : [
-            (perGame, reportProblem),
-            (controllerSkin, resetROM),
-            (editPad, clearCache),
-        ])
+        // Rows pair by position: Shaders, the screenshot and the capture rows push everything below them down one row each.
+        let horizontalPairs = Array(zip(
+            [stop, osd, virtualPad, fullScreen, hideMenu, speed, perGame, controllerSkin, editPad, ControllerTargetID.macroStudio],
+            [resume, gameController, saveStates, changeDisc, achievements, cheats]
+                + (shaderChainAvailable ? [shaders] : []) + [ControllerTargetID.screenshot, reportProblem] + captureTargets + [resetROM, clearCache]
+        ))
         for (left, right) in horizontalPairs
         where available.contains(left) && available.contains(right) {
             links.append(
@@ -333,6 +339,7 @@ struct QuickMenuNavigationGraph {
         if !hidesPadLayoutEditorForController {
             contentOrder.append(ControllerTargetID.editPadLayout)
         }
+        if vmMenuAvailable { contentOrder.append(ControllerTargetID.macroStudio) }
         if gameMenuAvailable {
             contentOrder.append(ControllerTargetID.gameController)
         }
@@ -349,7 +356,9 @@ struct QuickMenuNavigationGraph {
         if shaderChainAvailable {
             contentOrder.append(ControllerTargetID.shaders)
         }
+        if vmMenuAvailable { contentOrder.append(ControllerTargetID.screenshot) }
         contentOrder.append(ControllerTargetID.reportProblem)
+        contentOrder.append(contentsOf: captureTargets)
         if vmMenuAvailable { contentOrder.append(ControllerTargetID.resetROM) }
         if gameMenuAvailable { contentOrder.append(ControllerTargetID.clearCache) }
         contentOrder.append(ControllerTargetID.backToMenu)

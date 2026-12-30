@@ -83,6 +83,11 @@
 #include "pcsx2/SIO/Pad/PadScript.h"
 #include "pcsx2/EECycleRate.h"
 #include "pcsx2/VMManager.h"
+#include "pcsx2/PINE.h"
+#include "pcsx2/DebugTools/PineCheckpoint.h"
+#include "pcsx2/DebugTools/PineEntry.h"
+#include "pcsx2/DebugTools/PineMachine.h"
+#include "pcsx2/DebugTools/PineRun.h"
 #include "pcsx2/VUmicro.h"
 
 // --statereport decode targets
@@ -163,6 +168,7 @@ enum class RunMode
 	ContMem,
 	SpeedhackDiff,
 	LiveRun,
+	Serve,
 	Disasm,
 	StateReport,
 	TwinDump,
@@ -712,6 +718,10 @@ void Host::OnSaveStateLoaded(const std::string_view filename, bool was_successfu
 {
 }
 
+void Host::OnSaveStateSaving(const std::string_view filename)
+{
+}
+
 void Host::OnSaveStateSaved(const std::string_view filename)
 {
 }
@@ -721,6 +731,7 @@ void Host::OnSaveStateSaved(const std::string_view filename)
 // the CPU thread itself runs at once, and one from another thread waits for the drain.
 static std::mutex s_cpu_thread_tasks_mutex;
 static std::condition_variable s_cpu_thread_tasks_done;
+static std::condition_variable s_cpu_thread_wake;
 static std::deque<std::function<void()>> s_cpu_thread_tasks;
 
 void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false */)
@@ -734,6 +745,7 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false 
 
 	std::unique_lock lock(s_cpu_thread_tasks_mutex);
 	s_cpu_thread_tasks.push_back(std::move(function));
+	s_cpu_thread_wake.notify_one();
 	if (block)
 		s_cpu_thread_tasks_done.wait(lock, [] { return s_cpu_thread_tasks.empty(); });
 }
@@ -959,19 +971,7 @@ s32 Host::Internal::GetTranslatedStringImpl(
 
 std::string Host::TranslatePluralToString(const char* context, const char* msg, const char* disambiguation, int count)
 {
-	TinyString count_str = TinyString::from_format("{}", count);
-
-	std::string ret(msg);
-	for (;;)
-	{
-		std::string::size_type pos = ret.find("%n");
-		if (pos == std::string::npos)
-			break;
-
-		ret.replace(pos, 2, count_str.view());
-	}
-
-	return ret;
+	return Host::Internal::FormatPluralString(msg, count);
 }
 
 static void PrintCommandLineVersion()
@@ -999,6 +999,9 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               to be architecturally transparent must NOT change the EE-RAM trajectory before the\n");
 	std::fprintf(stderr, "               baseline control floor breaks; the first such divergence (with ReportMemDiff at it) is a\n");
 	std::fprintf(stderr, "               misfire (e.g. the Burnout-3 WaitLoop timeout-loop skip). Diffs EE main RAM + scratchpad.\n");
+#ifdef ENABLE_PINE_DEBUGGER
+	std::fprintf(stderr, "  --serve:     Serve PINE paused at --savestate, or at the first instruction of --iso <disc or ELF>.\n");
+#endif
 	std::fprintf(stderr, "  --liverun:   Reproduce the in-game HANG headlessly: single EE-jit pass with the LIVE subsystems\n");
 	std::fprintf(stderr, "               the diff modes suppress (real GS so GIF is consumed, MTVU on). A 10s no-frame-\n");
 	std::fprintf(stderr, "               progress watchdog samples the live EE PC to fingerprint the spin loop, then exits 42.\n");
@@ -1083,12 +1086,12 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --mkstate <out.p2s>: run --frames under the production JIT (from --savestate if given, else a\n");
 	std::fprintf(stderr, "               cold disc boot) and write a savestate. Bootstrap twindiff states on the WORKING\n");
 	std::fprintf(stderr, "               binary, positioned BEFORE the corrupting computation (e.g. before a level load).\n");
-	std::fprintf(stderr, "  --settings-churn N <lockstep|threaded|lag|vuaot>: in the twin passes and the --liverun, apply a settings change through\n");
+	std::fprintf(stderr, "  --settings-churn N <lockstep|threaded|lag|vuaot|mtvu>: in the twin passes and the --liverun, apply a settings change through\n");
 	std::fprintf(stderr, "               VMManager::ApplySettings every N frames, as a player changing a setting mid-game would.\n");
 	std::fprintf(stderr, "               'lockstep' flips the IOP thread between Off and Lockstep (a mode change: the thread\n");
 	std::fprintf(stderr, "               starts or stops and the EE recompiler is reset); 'lag' flips only the IOP thread lag\n");
 	std::fprintf(stderr, "               (the same recompiler resets, no mode change), the control for it. Each pass starts from\n");
-	std::fprintf(stderr, "               the settings it began the run with. Both must leave the fingerprint unchanged.\n");
+	std::fprintf(stderr, "               the settings it began the run with. Both must leave the fingerprint unchanged. 'mtvu' switches the VU1 thread off and on.\n");
 	std::fprintf(stderr, "  --no-vm-vuaot-flips 0,1,0: before the VM boots, set EnableVUAot to each value in turn and apply the settings with no\n");
 	std::fprintf(stderr, "               VM running (the desktop settings window does the same with no game); on to off clears what vu-aot saved.\n");
 	std::fprintf(stderr, "  --change-disc N <image>: in a --liverun, swap the disc for <image> at frame N, from the CPU thread, as the\n");
@@ -1199,6 +1202,13 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				s_mode = RunMode::SpeedhackDiff;
 				continue;
 			}
+#ifdef ENABLE_PINE_DEBUGGER
+			else if (CHECK_ARG("--serve"))
+			{
+				s_mode = RunMode::Serve;
+				continue;
+			}
+#endif
 			else if (CHECK_ARG("--liverun"))
 			{
 				s_mode = RunMode::LiveRun;
@@ -1469,9 +1479,9 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				const std::string_view n = StringUtil::StripWhitespace(argv[++i]);
 				s_churn_kind = StringUtil::StripWhitespace(argv[++i]);
 				const std::optional<u32> every = StringUtil::FromChars<u32>(n, 10);
-				if (!every.has_value() || every.value() == 0 || (s_churn_kind != "lockstep" && s_churn_kind != "threaded" && s_churn_kind != "lag" && s_churn_kind != "vuaot"))
+				if (!every.has_value() || every.value() == 0 || (s_churn_kind != "lockstep" && s_churn_kind != "threaded" && s_churn_kind != "lag" && s_churn_kind != "vuaot" && s_churn_kind != "mtvu"))
 				{
-					Console.Error("--settings-churn expects N (frames) and a kind: lockstep, threaded, lag or vuaot.");
+					Console.Error("--settings-churn expects N (frames) and a kind: lockstep, threaded, lag, vuaot or mtvu.");
 					return false;
 				}
 				s_churn_every = every.value();
@@ -1855,9 +1865,19 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 	if (s_savestate_path.empty())
 	{
 		// --dump-config can run without a state (it then dumps the boot-time config).
-		// --mkstate can cold-boot the disc to CREATE the first state. Every other mode
-		// replays state.
-		if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState)
+		// --mkstate and --serve can cold-boot a disc or executable.
+		if (s_mode == RunMode::Serve)
+		{
+			if (VMManager::IsElfFileName(s_iso_path))
+				s_iso_path = Path::RealPath(s_iso_path);
+			if (s_no_disc || (!VMManager::IsDiscFileName(s_iso_path) && !VMManager::IsElfFileName(s_iso_path)))
+			{
+				Console.Error("--serve without --savestate requires --iso <disc or ELF>.");
+				return false;
+			}
+			params.fast_boot = true;
+		}
+		else if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState)
 		{
 			Console.Error("No savestate provided (use --savestate <file>).");
 			return false;
@@ -2003,6 +2023,13 @@ void EERunner::SettingsOverride()
 	// on, which also brings the VU program cache up (UseVUProgramCache).
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot", false);
 
+	// A disc read the host is late with moves guest time, so a cold file cache would change the counts of an A/B.
+	// Runs wait for the host unless EERUNNER_LATEREADS=1 asks for what the frontends do.
+	{
+		const char* e = std::getenv("EERUNNER_LATEREADS");
+		cdvdSetWaitForHostReads(!(e && *e == '1'));
+	}
+
 	// EERUNNER_EECYCLESKIP / EERUNNER_EECYCLERATE: apply the EE cycle
 	// speedhacks. The Android Low-End preset ships EECycleSkip=1 and handheld
 	// users add underclock on top; timing-poison triage needs the handheld's
@@ -2123,8 +2150,7 @@ void EERunner::SettingsOverride()
 	s_settings_interface.SetIntValue("EmuCore/GS", "FramesToDraw", 1);
 	s_settings_interface.SetIntValue("EmuCore/GS", "FramesToSkip", 0);
 
-	// Don't limit speed (also set on the VM via SetLimiterMode after init).
-	s_settings_interface.SetBoolValue("EmuCore/GS", "FrameLimitEnable", s_frame_limiter);
+	// No vsync. The frame limiter is not a setting: SetLimiterMode sets it once the VM is up.
 	s_settings_interface.SetIntValue("EmuCore/GS", "VsyncEnable", 0);
 
 	// Disable input sources; we drive nothing.
@@ -2154,6 +2180,22 @@ void EERunner::SettingsOverride()
 	{
 		s_settings_interface.SetStringValue(so.section.c_str(), so.key.c_str(), so.value.c_str());
 		Console.WriteLn(fmt::format("SettingsOverride: --set [{}] {} = {}", so.section, so.key, so.value));
+	}
+
+	if (s_mode == RunMode::Serve)
+	{
+		// Bind only after reaching the initial stop. A debug run must not use a player's cards.
+		s_settings_interface.SetBoolValue("EmuCore", "EnablePINE", false);
+		s_settings_interface.SetBoolValue("EmuCore", "HostFs", false);
+		s_settings_interface.SetBoolValue("DEV9/Hdd", "HddEnable", false);
+		s_settings_interface.SetBoolValue("EmuCore", "AutosaveOnShutdown", false);
+		s_settings_interface.SetIntValue("EmuCore", "AutosaveIntervalMinutes", 0);
+		for (u32 port = 1; port <= 2; port++)
+		{
+			s_settings_interface.SetBoolValue("MemoryCards", fmt::format("Slot{}_Enable", port).c_str(), false);
+			for (u32 slot = 1; slot <= 4; slot++)
+				s_settings_interface.SetBoolValue("MemoryCards", fmt::format("Multitap{}_Slot{}_Enable", port, slot).c_str(), false);
+		}
 	}
 
 #if defined(ARCH_ARM64)
@@ -3816,7 +3858,7 @@ static void ApplyChurnBaseline(bool restore)
 	struct Base
 	{
 		bool lockstep, vuaot;
-		int iop_thread, lag;
+		int iop_thread, lag, vu1_thread;
 	};
 	static std::optional<Base> base;
 	if (!base)
@@ -3824,7 +3866,8 @@ static void ApplyChurnBaseline(bool restore)
 		base = Base{s_settings_interface.GetBoolValue("EmuCore/Speedhacks", "iopThreadLockstep", false),
 			s_settings_interface.GetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot", false),
 			s_settings_interface.GetIntValue("EmuCore/Speedhacks", "IOPThreadChoice", 0),
-			s_settings_interface.GetIntValue("EmuCore/Speedhacks", "iopThreadLag", 6144)};
+			s_settings_interface.GetIntValue("EmuCore/Speedhacks", "iopThreadLag", 6144),
+			s_settings_interface.GetIntValue("EmuCore/Speedhacks", "VU1ThreadChoice", 0)};
 	}
 	if (!restore)
 		return;
@@ -3832,6 +3875,7 @@ static void ApplyChurnBaseline(bool restore)
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "IOPThreadChoice", base->iop_thread);
 	s_settings_interface.SetBoolValue("EmuCore/CPU/Recompiler", "EnableVUAot", base->vuaot);
 	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "iopThreadLag", base->lag);
+	s_settings_interface.SetIntValue("EmuCore/Speedhacks", "VU1ThreadChoice", base->vu1_thread);
 	VMManager::ApplySettings();
 }
 
@@ -3852,6 +3896,12 @@ static void ApplySettingsChurn()
 		s_settings_interface.SetBoolValue("EmuCore/Speedhacks", "iopThreadLockstep", false);
 		if (s_stress)
 			Console.WriteLn(fmt::format("STRESS: settings change: IOP thread {} -> {}", on ? "on" : "off", on ? "off" : "on"));
+	}
+	else if (s_churn_kind == "mtvu")
+	{
+		const bool on = s_settings_interface.GetIntValue("EmuCore/Speedhacks", "VU1ThreadChoice", 0) == static_cast<int>(ThreadSetting::On);
+		s_settings_interface.SetIntValue("EmuCore/Speedhacks", "VU1ThreadChoice", static_cast<int>(on ? ThreadSetting::Off : ThreadSetting::On));
+		Console.WriteLn(fmt::format("CHURN: VU1 thread {} -> {}", on ? "on" : "off", on ? "off" : "on"));
 	}
 	else if (s_churn_kind == "vuaot")
 	{
@@ -5935,6 +5985,66 @@ static int RunLiveRun()
 #define main real_main
 #endif
 
+#ifdef ENABLE_PINE_DEBUGGER
+static int ServePausedVM()
+{
+	if (s_savestate_path.empty())
+	{
+		if (!PineDebug::Entry::Arm())
+		{
+			Console.Error("Cannot arm a clean executable entry stop.");
+			return EXIT_FAILURE;
+		}
+
+		// Limit a failed boot to 30 seconds of guest video at 60 Hz.
+		VMManager::FrameAdvance(1800);
+		while (VMManager::GetState() == VMState::Running)
+			VMManager::Execute();
+		if (!PineDebug::Entry::Finish())
+		{
+			Console.Error("No verified first dispatch during boot.");
+			return EXIT_FAILURE;
+		}
+	}
+	else
+	{
+		Error error;
+		if (!PineDebug::Checkpoint::Register(s_savestate_path, &error) || !PineDebug::Checkpoint::Reload(&error))
+		{
+			Console.ErrorFmt("Cannot load checkpoint: {}", error.GetDescription());
+			return EXIT_FAILURE;
+		}
+		PineDebug::Run::SetInput(std::string(PineDebug::Checkpoint::Input()));
+	}
+	PineDebug::AdoptPausedVM();
+	s_settings_interface.SetBoolValue("EmuCore", "EnablePINE", true);
+	VMManager::ApplySettings();
+	if (!PINEServer::IsInitialized())
+		return EXIT_FAILURE;
+
+	while (PINEServer::IsInitialized())
+	{
+		DrainCpuThreadTasks();
+		switch (VMManager::GetState())
+		{
+			case VMState::Running:
+				VMManager::Execute();
+				break;
+			case VMState::Paused:
+			{
+				std::unique_lock lock(s_cpu_thread_tasks_mutex);
+				s_cpu_thread_wake.wait_for(lock, std::chrono::milliseconds(100),
+					[] { return !s_cpu_thread_tasks.empty() || VMManager::GetState() != VMState::Paused; });
+				break;
+			}
+			default:
+				return EXIT_SUCCESS;
+		}
+	}
+	return EXIT_SUCCESS;
+}
+#endif
+
 static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 {
 	ret->store(EXIT_FAILURE);
@@ -5972,7 +6082,10 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 			// Run unlimited — the runner steps frame-by-frame and needs no
 			// wall-clock pacing.
 			VMManager::SetLimiterMode(s_frame_limiter ? LimiterModeType::Nominal : LimiterModeType::Unlimited);
-			VMManager::SetState(VMState::Paused);
+			// Initialize already paused the VM. A second pause would charge
+			// the host's uptime to the debugger before its first resume.
+			if (s_mode != RunMode::Serve)
+				VMManager::SetState(VMState::Paused);
 
 			int code = EXIT_FAILURE;
 			switch (s_mode)
@@ -6021,6 +6134,12 @@ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
 				case RunMode::SpeedhackDiff:
 					code = RunSpeedhackDiff();
 					break;
+
+#ifdef ENABLE_PINE_DEBUGGER
+				case RunMode::Serve:
+					code = ServePausedVM();
+					break;
+#endif
 
 				case RunMode::LiveRun:
 					code = RunLiveRun();
@@ -6175,6 +6294,10 @@ int main(int argc, char* argv[])
 		ee_divtrace::g_fp_exclude = (e[0] != '0');
 
 	// Override settings that shouldn't be picked up from defaults or INIs.
+#ifdef ENABLE_PINE_DEBUGGER
+	if (s_mode == RunMode::Serve)
+		PineDebug::Entry::ConfigureRunner(s_savestate_path.empty());
+#endif
 	EERunner::SettingsOverride();
 
 	std::atomic<int> thread_ret;

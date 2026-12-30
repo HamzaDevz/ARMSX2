@@ -10,6 +10,42 @@
 
 namespace GSTextureReplacements
 {
+	// Bytes allowed to materialize between two samples of system memory. A reservation
+	// issued while the sample is being read must count against the new sample too.
+	struct GrowthBudget
+	{
+		static constexpr size_t MiB = 1024 * 1024;
+		size_t credit = 0;
+		size_t granted = 0;
+		size_t sampled = 0;
+		bool pressure = false;
+		unsigned good_samples = 0;
+
+		void Refresh(size_t available, size_t outstanding, size_t before)
+		{
+			sampled = before;
+			const size_t usable = !available ? 64 * MiB : (available > 512 * MiB ? available - 512 * MiB : 0);
+			credit = usable > outstanding ? usable - outstanding : 0;
+			const size_t concurrent = granted - before;
+			credit = credit > concurrent ? credit - concurrent : 0;
+			if (!available || available <= 512 * MiB)
+				pressure = true;
+			if (available < 768 * MiB)
+				good_samples = 0;
+			else if (pressure && ++good_samples >= 2)
+				pressure = false;
+		}
+
+		bool Spend(size_t bytes, bool speculative)
+		{
+			if (bytes > credit || (speculative && (pressure || credit - bytes < 256 * MiB)))
+				return false;
+			granted += bytes;
+			credit -= bytes;
+			return true;
+		}
+	};
+
 	struct ReplacementTexture
 	{
 		u32 width;
@@ -29,14 +65,18 @@ namespace GSTextureReplacements
 		};
 		std::vector<MipData> mips;
 
-		/// Produced by the texture upscaler rather than loaded from a pack. Its mip chain is
-		/// complete, so the GPU must not regenerate it from the base level.
+		/// Produced by the texture upscaler rather than loaded from a pack.
 		bool generated = false;
+
+		/// Only set during a pack decode. Reserve the payload and conversion scratch once the header is known.
+		std::function<bool(size_t)> reserve;
 	};
 
 	void Initialize();
 	void GameChanged();
-	void ReloadReplacementMap();
+	/// Reads the list of the game's replacement files again and drops the textures made from the old ones. On the GS
+	/// thread. Does nothing without a hardware renderer: one reads the list when it is created.
+	void ReloadPack();
 	void UpdateConfig(Pcsx2Config::GSOptions& old_config);
 	void Shutdown();
 
@@ -44,9 +84,18 @@ namespace GSTextureReplacements
 
 	bool HasAnyReplacementTextures();
 	bool HasReplacementTextureWithOtherPalette(const GSTextureCache::HashCacheKey& hash);
+
+	/// Lets `hash` use the pack's file for `other`, the same texture over other levels, unless it has its own.
+	/// `first_level` is where `hash` starts in it.
+	bool ShareReplacementTexture(const GSTextureCache::HashCacheKey& hash, const GSTextureCache::HashCacheKey& other,
+		u8 first_level);
+
 	GSTexture* LookupReplacementTexture(const GSTextureCache::HashCacheKey& hash, bool mipmap, bool* pending, std::pair<u8, u8>* alpha_minmax);
-	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex, bool mipmap);
+	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex);
 	void ProcessAsyncLoadedTextures();
+#ifdef PCSX2_RECOMPILER_TESTS
+	void SetCacheBudgetForTests(size_t bytes);
+#endif
 
 	/// Texture upscaling. A generated texture is looked up, uploaded and injected like a pack
 	/// texture, and a pack texture for the same name always wins.
@@ -70,10 +119,6 @@ namespace GSTextureReplacements
 		/// guest mips only when the lod range is set and HWMipmap is on.
 		GIFRegTEX0 level_tex0[7];
 		u32 guest_levels;
-
-		/// The lod range is set, so the native texture has mips (the same value LookupReplacementTexture
-		/// takes as `mipmap`).
-		bool mipmap;
 
 		/// The lod range is set but HWMipmap is off, so the native texture gets driver-generated
 		/// mips. The upscaled texture gets a CPU box filtered chain from its own base level.
@@ -106,9 +151,6 @@ namespace GSTextureReplacements
 	/// Counts a draw that used the original texels of a texture it would otherwise have read upscaled.
 	void NoteUpscaleNativeDraw();
 
-	/// Returns once every queued upscale job and the ones running have finished. For tests.
-	void SyncUpscaleWorkers();
-
 	void DumpTexture(const GSTextureCache::HashCacheKey& hash, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA,
 		GSTextureCache::SourceRegion region, GSLocalMemory& mem, u32 level);
 	void ClearDumpedTextureList();
@@ -118,6 +160,10 @@ namespace GSTextureReplacements
 
 	/// Get the number of replacement textures that have been loaded/cached.
 	u32 GetLoadedTextureCount();
+
+	/// Drops every cached texture that is not waiting for its upload. What is on the GPU stays; a texture that
+	/// comes back later is loaded again. Any thread.
+	void TrimReplacementCache();
 
 	/// Loader will take a filename and interpret the format (e.g. DDS, PNG, etc).
 	using ReplacementTextureLoader = bool (*)(const std::string& filename, GSTextureReplacements::ReplacementTexture* tex, bool only_base_image);

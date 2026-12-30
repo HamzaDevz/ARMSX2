@@ -55,11 +55,15 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     MainActivityRuntime.prefs.getString(LayoutPreference, LibraryLayout.Grid.name) ?: LibraryLayout.Grid.name,
                 )
             }.getOrDefault(LibraryLayout.Grid)
+            val sort = runCatching {
+                HomeSort.valueOf(MainActivityRuntime.prefs.getString(SortPreference, HomeSort.Title.name) ?: HomeSort.Title.name)
+            }.getOrDefault(HomeSort.Title)
             pendingInitialScan = romDirectories.isNotEmpty() && cached.key != repository.cacheKey(romDirectories)
             state.value = buildState(
                 base = state.value.copy(
                     allGames = cached.games,
                     layout = layout,
+                    sort = sort,
                     initialized = cached.games.isNotEmpty() || !pendingInitialScan,
                 ),
             )
@@ -125,6 +129,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSort(value: HomeSort) {
+        MainActivityRuntime.prefs.edit { putString(SortPreference, value.name) }
         state.value = buildState(state.value.copy(sort = value, selectedIndex = 0))
     }
 
@@ -154,10 +159,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun launch(game: GameInfo) {
-        repository.markPlayed(game)
-        state.value = buildState(state.value)
         val launchPath = if (game.uri.scheme == "file") game.uri.path ?: game.uri.toString() else game.uri.toString()
-        MainActivityRuntime.launchGame(launchPath, game)
+        MainActivityRuntime.launchGame(launchPath, game) {
+            repository.markPlayed(game)
+            state.value = buildState(state.value)
+        }
     }
 
     /** Mark a game hidden (or un-hidden) and refresh the visible list. */
@@ -245,5 +251,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         // String-valued now (Grid/List/Shelf). New key so the old boolean pref is
         // ignored and everyone starts at Grid rather than mis-parsing "true"/"false".
         const val LayoutPreference = "library.layout.mode"
+        const val SortPreference = "library.sort.mode"
     }
 }

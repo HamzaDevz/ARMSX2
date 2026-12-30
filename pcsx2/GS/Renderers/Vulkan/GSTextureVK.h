@@ -15,7 +15,6 @@ public:
 	enum class Layout : u32
 	{
 		Undefined,
-		Preinitialized,
 		ColorAttachment,
 		DepthStencilAttachment,
 		ShaderReadOnly,
@@ -103,6 +102,11 @@ public:
 
 	// Call when the texture is bound to the pipeline, or read from in a copy.
 	__fi void SetUseFenceCounter(u64 counter) { m_use_fence_counter = counter; }
+	__fi u64 GetUseFenceCounter() const { return m_use_fence_counter; }
+
+	// Call instead when it is bound as a target, or written in a copy or by a clear.
+	__fi void SetWriteFenceCounter(u64 counter) { m_use_fence_counter = m_write_fence_counter = counter; }
+	__fi u64 GetWriteFenceCounter() const { return m_write_fence_counter; }
 
 private:
 	GSTextureVK(Usage usage, Format format, int width, int height, int levels, VkImage image, VmaAllocation allocation,
@@ -118,6 +122,8 @@ private:
 	VkBuffer AllocateUploadStagingBuffer(const void* data, u32 pitch, u32 upload_pitch, u32 height) const;
 	void UpdateFromBuffer(VkCommandBuffer cmdbuf, int level, u32 x, u32 y, u32 width, u32 height, u32 buffer_height,
 		u32 row_length, VkBuffer buffer, u32 buffer_offset);
+	/// Copies a rectangle written at `buffer_offset` of `buffer` into the texture and leaves it ready to sample.
+	void FinishUpload(const GSVector4i& r, int level, u32 upload_pitch, VkBuffer buffer, u32 buffer_offset);
 
 	VkImage m_image = VK_NULL_HANDLE;
 	VmaAllocation m_allocation = VK_NULL_HANDLE;
@@ -132,6 +138,7 @@ private:
 	// Contains the fence counter when the texture was last used.
 	// When this matches the current fence counter, the texture was used this command buffer.
 	u64 m_use_fence_counter = 0;
+	u64 m_write_fence_counter = 0;
 
 	int m_map_level = std::numeric_limits<int>::max();
 	GSVector4i m_map_area = GSVector4i::zero();

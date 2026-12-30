@@ -223,6 +223,10 @@ public:
 	// returns true if any changes were made
 	static bool CleanMemcardFilename(char* name);
 
+	// Renames the files in a save directory that have the name the card gives them, as an import writes it, instead of
+	// the cleaned one they are opened by.
+	static void CleanHostFileNames(const std::string& dirPath);
+
 	static void WriteIndex(const std::string& baseFolderName, MemoryCardFileEntry* const entry, MemoryCardFileMetadataReference* const parent);
 
 private:
@@ -351,7 +355,8 @@ public:
 	// Write any cached writes out to the file system now, rather than waiting out the
 	// post-write frame countdown -- which only advances while frames are being drawn, so a
 	// paused VM never reaches it.
-	void FlushNow();
+	// Returns false if the card is closed or the flush was aborted.
+	bool FlushNow();
 	// Checks whether the Memory Card is formatted.
 	bool IsFormatted() const;
 
@@ -501,7 +506,7 @@ protected:
 
 
 	// flush the whole cache to the internal data and/or host file system
-	void Flush();
+	bool Flush();
 
 	// flush a single page of the cache to the internal data and/or host file system
 	// a page that could not be written stays cached; returns false if the page was not cached

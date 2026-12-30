@@ -36,13 +36,6 @@ enum class GSVideoMode : u8
 	HDTV_1080I
 };
 
-enum class GSDisplayAlignment
-{
-	Center,
-	LeftOrTop,
-	RightOrBottom
-};
-
 struct GSAdapterInfo
 {
 	std::string name;
@@ -72,19 +65,20 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 	std::optional<const Pcsx2Config::GSOptions*> old_config);
 void GSreset(bool hardware_reset);
 void GSclose();
-void GSgifSoftReset(u32 mask);
 void GSwriteCSR(u32 csr);
 void GSInitAndReadFIFO(u8* mem, u32 size);
+void GSLateRead(u32 number, u32 number_here, u32 field, bool wait); // the read that the registers describe, for GSLateReads
 void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
 void GSgifTransfer(const u8* mem, u32 size);
-void GSgifTransfer1(u8* mem, u32 addr);
-void GSgifTransfer2(u8* mem, u32 size);
-void GSgifTransfer3(u8* mem, u32 size);
 /// A vsync packet: the registers of the next scanout are in place. GSFinishField() comes first, while those of the
 /// field before still are, and shows that field if it was not shown yet (GSFieldShow.h).
 void GSFinishField();
-/// Returns whether the field was shown.
-bool GSvsync(u32 field, bool registers_written, bool may_wait);
+/// Returns whether the field no longer holds the EE back: it was shown, or it is provisional (sent by game data inside the
+/// vblank, and shown at GSVblankEnd(), with the registers the vblank handler leaves) and does not wait for a copy.
+bool GSvsync(u32 field, bool registers_written, bool may_wait, bool provisional);
+/// The vblank of a provisional field has ended and m_regs has its display registers and CSR. `registers_written`: the
+/// vblank handler wrote a display register after the packet.
+void GSVblankEnd(bool registers_written);
 /// The game swapped buffers after the last vsync packet, which did not have the new one.
 void GSLateSwap();
 /// The MTGS thread has run everything the EE sent.
@@ -94,8 +88,8 @@ void GSPacketEnd();
 void GSPaceTransferEnd();
 void GSPaceRingEmpty();
 void GSResetPacing();
-// Manual frameskip (Android low-end devices): present 1 of every (frames+1)
-// VSyncs, skipping presentation of the rest. 0 disables. See GSRenderer::VSync.
+// Manual frameskip (low-end devices): present 1 of every (frames+1) fields that
+// duplicate skipping keeps. 0 disables. See GSRenderer::ShowField.
 void GSSetManualFrameSkip(u32 frames);
 u32 GSGetManualFrameSkip();
 // Max presented-FPS cap. Caps the DISPLAY frame rate without touching emulation
@@ -120,7 +114,8 @@ u32 GSGetVideoDecodeCount();
 int GSfreeze(FreezeAction mode, freezeData* data);
 std::string GSGetBaseSnapshotFilename();
 // False if there is no renderer, or a snapshot is already queued and this request was dropped.
-bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0);
+// `quiet` hides the GS dump and screenshot messages, failures included.
+bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0, bool quiet = false);
 // True while a dump is open and taking frames. Queueing a snapshot over one of these does not
 // start a second dump -- it overwrites the remaining frame count and cuts the recording short.
 bool GSIsDumpRecording();
@@ -149,17 +144,22 @@ struct GSDumpStatus
 GSDumpStatus GSGetDumpStatus();
 
 // True when the two-object split is live: a pipelined back thread with its own front parser.
-// Not the same question as the BackThreadMode setting, which downgrades to lockstep when the
-// split is unsupported, so this is the only way to tell whether the mode really engaged.
+// Not the same question as the BackThread setting: the split stays off where it is not supported,
+// whatever the setting says.
 bool GSHasFrontParser();
 // Waits until the GS back thread has executed every queued record. MTGS thread only. No-op with
 // GS multi-threading off.
 void GSDrainBackQueue();
-void GSStopGSDump();
+// `close_now` closes an open dump at once; a paused game never reaches its next frame.
+void GSStopGSDump(bool close_now = false);
 void GSPresentCurrentFrame();
+
+/// For the GS thread without work: whether a present waits for the GPU (GSDevice::PresentHeld), and a look at it. The look
+/// takes up to a millisecond, or as long as the GPU needs with `at_once`, after which none is held.
+bool GSIsPresentHeld();
+void GSPresentHeld(bool at_once);
 void GSThrottlePresentation();
 void GSGameChanged(const std::string& serial, u32 crc);
-void GSSetDisplayAlignment(GSDisplayAlignment alignment);
 void GSSetPortraitRenderTopAlign(bool enabled);
 /// Pixels kept clear at the top of a portrait window (display cutout / camera).
 void GSSetPortraitRenderTopInset(int pixels);
@@ -182,6 +182,9 @@ bool GSIsHardwareRenderer();
 /// configured renderer and reads Auto after a reopen that was given the unresolved setting, this is what the
 /// device actually is. Safe to read from any thread.
 RenderAPI GSGetCurrentRenderAPI();
+#ifdef PCSX2_RECOMPILER_TESTS
+void GSSetCurrentRenderAPIForTest(RenderAPI api);
+#endif
 
 /// Whether this renderer's GetOutput() reads the framebuffer at the display's own offset,
 /// block-aligning as it goes, rather than reading the whole buffer and leaving the offset

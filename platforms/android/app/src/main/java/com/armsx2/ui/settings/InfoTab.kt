@@ -15,14 +15,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipboardManager
@@ -35,9 +31,11 @@ import com.armsx2.CustomNames
 import com.armsx2.GameInfo
 import com.armsx2.PlayTime
 import com.armsx2.config.ConfigStore
-import com.armsx2.config.GameSettingsTransfer
 import com.armsx2.i18n.I18n
 import com.armsx2.i18n.str
+import com.armsx2.runtime.AutoLoadOnBoot
+import com.armsx2.runtime.AutoSaveOnExit
+import com.armsx2.runtime.GameSwitch
 import com.armsx2.ui.common.EmptyState
 import com.armsx2.ui.common.GlassPanel
 import com.armsx2.ui.common.SectionTitle
@@ -76,65 +74,6 @@ fun InfoTab(game: GameInfo?) {
     // The key the game's settings are stored under: its serial, or for a game without one (an ELF)
     // its file name.
     val settingsKey = game.settingsKey
-    val scope = rememberCoroutineScope()
-    val importPlan = remember { mutableStateOf<GameSettingsTransfer.Plan?>(null) }
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null && settingsKey != null) {
-            runCatching {
-                val json = ConfigStore.loadOverrides(settingsKey)?.toString() ?: "{}"
-                context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
-            }
-        }
-    }
-    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && settingsKey != null) {
-            scope.launch(Dispatchers.IO) {
-                val reading = runCatching { com.armsx2.GameSettingsFiles.read(context, uri, only = settingsKey) }
-                withContext(Dispatchers.Main) {
-                    val r = reading.getOrNull()
-                    when {
-                        r?.plan != null -> { importPlan.value = r.plan }
-                        r?.problem != null -> com.armsx2.ui.ps2.ps2Toast(context, I18n.get(r.problem.messageKey), long = true)
-                        else -> com.armsx2.ui.ps2.ps2Toast(context, importFailed(reading.exceptionOrNull()), long = true)
-                    }
-                }
-            }
-        }
-    }
-    importPlan.value?.let { p ->
-        val message = GameSettingsTransfer.describe(p, I18n::get, single = true)
-        if (p.applied.isEmpty()) {
-            com.armsx2.ui.common.NotifyOverlay(
-                title = str("info.importSettings"),
-                message = message,
-                onDismiss = { importPlan.value = null },
-                idPrefix = "infoImport",
-            )
-        } else {
-            com.armsx2.ui.common.ConfirmOverlay(
-                title = str("info.importSettings.title"),
-                message = message,
-                onConfirm = {
-                    importPlan.value = null
-                    scope.launch(Dispatchers.IO) {
-                        val result = runCatching { com.armsx2.GameSettingsFiles.apply(p, withGlobal = false) }
-                        withContext(Dispatchers.Main) {
-                            if (result.isSuccess) com.armsx2.GameSettingsFiles.refreshShownSettings(p, withGlobal = false)
-                            com.armsx2.ui.ps2.ps2Toast(
-                                context,
-                                if (result.isSuccess) I18n.get("app.gameSettings.imported") else importFailed(result.exceptionOrNull()),
-                                long = true,
-                            )
-                        }
-                    }
-                },
-                onDismiss = { importPlan.value = null },
-                confirmLabel = str("action.import"),
-                idPrefix = "infoImport",
-            )
-        }
-    }
-
     // Custom cover art — for serial-less / ELF / homebrew games the online repo
     // can't match. Writes into the shared covers/custom folder, so it shows on the
     // library tile immediately (CustomCovers.version drives re-resolve).
@@ -142,19 +81,6 @@ fun InfoTab(game: GameInfo?) {
     val hasCover = remember(coverVersion, game.uri) { CustomCovers.fileFor(context, game) != null }
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) CustomCovers.set(context, game, uri)
-    }
-
-    // Custom display name. Text entry hands off to LibraryKeyboard rather than a Compose
-    // AlertDialog: a modal Dialog owns its own focused window and swallows gamepad keys, so a
-    // pad user could open the rename box and then not be able to type in it. The keyboard has
-    // no "committed" callback — its closing IS the done signal, same as the shader-preset save.
-    val renaming = remember { mutableStateOf(false) }
-    LaunchedEffect(LibraryKeyboard.visible.value) {
-        if (renaming.value && !LibraryKeyboard.visible.value) {
-            renaming.value = false
-            // Blank clears the override and restores the parsed title.
-            CustomNames.setName(game.settingsKey, LibraryKeyboard.text.value)
-        }
     }
 
     GlassPanel(Modifier.fillMaxWidth()) {
@@ -189,18 +115,12 @@ fun InfoTab(game: GameInfo?) {
             InfoRow(str("info.path"), game.uri.toString(), clipboard)
             if (settingsKey != null) {
                 Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val doExport = { exporter.launch("$settingsKey-settings.json") }
-                    val doImport = { importer.launch(arrayOf("application/json", "*/*")) }
-                    OutlinedButton(
-                        onClick = doExport,
-                        modifier = Modifier.controllerFocusable("info.exportSettings", onConfirm = doExport),
-                    ) { Text(str("info.exportSettings")) }
-                    OutlinedButton(
-                        onClick = doImport,
-                        modifier = Modifier.controllerFocusable("info.importSettings", onConfirm = doImport),
-                    ) { Text(str("info.importSettings")) }
-                }
+                GameSwitchRow(str("savestate.autoSaveOnExit"), AutoSaveOnExit, settingsKey)
+                Spacer(Modifier.height(14.dp))
+                GameSwitchRow(str("savestate.autoLoadOnBoot"), AutoLoadOnBoot, settingsKey)
+                Spacer(Modifier.height(14.dp))
+                GameSettingsTransferRows(gameKey = settingsKey)
+
             }
             // Modded discs report a garbage internal title ("UN6 A35" for a Naruto mod) that the
             // GameDB can't correct, because the serial still belongs to the base game.
@@ -211,12 +131,17 @@ fun InfoTab(game: GameInfo?) {
             CustomNames.version.intValue
             val storedName = CustomNames.stored(game.settingsKey)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Text entry hands off to LibraryKeyboard rather than a Compose AlertDialog: a modal
+                // Dialog owns its own focused window and swallows gamepad keys, so a pad user could
+                // open the rename box and then not be able to type in it.
                 val openRename = {
-                    renaming.value = true
+                    val shown = storedName ?: game.title
                     LibraryKeyboard.open(
-                        storedName ?: game.title,
-                        onChange = {},
+                        shown,
                         placeholder = com.armsx2.i18n.I18n.get("info.customName.placeholder"),
+                        // Left as it was, the game's own title does not become a custom name. Blank
+                        // clears the custom name and restores the game's own title.
+                        onDone = { typed -> if (typed != shown) CustomNames.setName(game.settingsKey, typed) },
                     )
                 }
                 OutlinedButton(
@@ -257,6 +182,22 @@ fun InfoTab(game: GameInfo?) {
     }
 }
 
+/** This game's own choice for a [switch] of all games, or that it goes by the switch. */
+@Composable
+private fun GameSwitchRow(label: String, switch: GameSwitch, gameKey: String) {
+    var own by remember(gameKey, switch) { mutableStateOf(switch.ofGame(gameKey)) }
+    val on = str("common.on")
+    val off = str("common.off")
+    SegmentedRow(
+        label = label,
+        options = listOf("${str("memcard.useGlobal")} (${if (switch.global()) on else off})", on, off),
+        selectedIndex = GameSwitch.CHOICES.indexOf(own),
+    ) { index ->
+        own = GameSwitch.CHOICES[index]
+        switch.setOfGame(gameKey, own)
+    }
+}
+
 @Composable
 private fun InfoRow(label: String, value: String, clipboard: ClipboardManager) {
     // PS2 Mode: a row of Version Information's kind; Cross copies the value.
@@ -285,9 +226,6 @@ private fun InfoRow(label: String, value: String, clipboard: ClipboardManager) {
         }
     }
 }
-
-private fun importFailed(e: Throwable?): String =
-    I18n.get("app.gameSettings.failed").replace("%s", e?.message ?: e?.javaClass?.simpleName ?: "?")
 
 /** Coarse region from the serial prefix — enough for an at-a-glance info tab. */
 private fun regionName(serial: String?): String {

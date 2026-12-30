@@ -490,6 +490,9 @@ bool FolderMemoryCard::AddFolder(MemoryCardFileEntry* const dirEntry, const std:
 			}
 		}
 
+		if (parent != nullptr)
+			FileAccessHelper::CleanHostFileNames(dirPath);
+
 		int entryNumber = 2; // include . and ..
 		for (const auto& file : GetOrderedFiles(dirPath))
 		{
@@ -497,6 +500,12 @@ bool FolderMemoryCard::AddFolder(MemoryCardFileEntry* const dirEntry, const std:
 			{
 				// don't load files in the root dir if we're filtering; no official software stores files there
 				if (parent == nullptr)
+				{
+					continue;
+				}
+				// CleanHostFileNames() left it: the game has saved this file since, under its cleaned name
+				std::string cleanName(file.m_fileName);
+				if (FileAccessHelper::CleanMemcardFilename(cleanName.data()) && FileSystem::FileExists(Path::Combine(dirPath, cleanName).c_str()))
 				{
 					continue;
 				}
@@ -1120,28 +1129,26 @@ void FolderMemoryCard::NextFrame()
 	}
 }
 
-void FolderMemoryCard::FlushNow()
+bool FolderMemoryCard::FlushNow()
 {
 	if (!m_isEnabled)
-		{
-			return;
-		}
+		return false;
 
 	// The countdown above is driven by NextFrame(), which runs off vsync -- so while the VM is
 	// paused it does not advance at all and the pending flush is never reached, rather than
 	// merely being late. Clear it so a resumed VM does not immediately repeat this work.
 	// Flush() itself is a no-op when nothing is cached, so calling this on a quiet card is free.
 	m_framesUntilFlush = 0;
-	Flush();
+	return Flush();
 }
 
-void FolderMemoryCard::Flush()
+bool FolderMemoryCard::Flush()
 {
 	// Pages that are still cached after a flush stay until a write gives them a place, so a flush
 	// with nothing written since the last one has nothing new to do.
 	if (m_cache.empty() || !m_writtenSinceFlush)
 	{
-		return;
+		return true;
 	}
 
 #ifdef DEBUG_WRITE_FOLDER_CARD_IN_MEMORY_TO_FILE_ON_CHANGE
@@ -1162,7 +1169,7 @@ void FolderMemoryCard::Flush()
 	FlushSuperBlock();
 	if (!IsFormatted())
 	{
-		return;
+		return false;
 	}
 
 	// check if we were interrupted in the middle of a save operation, if yes abort
@@ -1171,7 +1178,7 @@ void FolderMemoryCard::Flush()
 	if (m_backupBlock2.programmedBlock != 0xFFFFFFFFu)
 	{
 		Console.Warning("FolderMcd: Aborting flush of slot %u, emulation was interrupted during save process!", m_slot);
-		return;
+		return false;
 	}
 
 	const u32 clusterCount = GetSizeInClusters();
@@ -1237,6 +1244,7 @@ void FolderMemoryCard::Flush()
 #ifdef DEBUG_WRITE_FOLDER_CARD_IN_MEMORY_TO_FILE_ON_CHANGE
 	WriteToFile(m_folderName.GetFullPath().RemoveLast() + L"-debug_" + wxDateTime::Now().Format(L"%Y-%m-%d-%H-%M-%S") + L"_post-flush.ps2");
 #endif
+	return true;
 }
 
 bool FolderMemoryCard::FlushPage(const u32 page)
@@ -1649,6 +1657,11 @@ bool FolderMemoryCard::WriteToFile(const u8* src, u32 adr, u32 dataLength)
 				{
 					failed = true;
 				}
+
+				// A full disk refuses the flush, not the write into the buffer. It has to show here, so
+				// that the page stays cached for a later flush.
+				if (!failed && std::fflush(file) != 0)
+					failed = true;
 
 				if (failed)
 				{
@@ -2372,7 +2385,8 @@ void FileAccessHelper::FlushAll()
 {
 	for (auto it = m_files.begin(); it != m_files.end(); ++it)
 	{
-		std::fflush(it->second.fileHandle);
+		if (it->second.writable && std::fflush(it->second.fileHandle) != 0)
+			ReportFailure(it->second.hostFilePath, true);
 	}
 }
 
@@ -2405,6 +2419,37 @@ bool FileAccessHelper::CleanMemcardFilename(char* name)
 	cleaned |= CleanMemcardFilenameEndDotOrSpace(name, filenameLength);
 
 	return cleaned;
+}
+
+void FileAccessHelper::CleanHostFileNames(const std::string& dirPath)
+{
+	FileSystem::FindResultsArray files;
+	FileSystem::FindFiles(dirPath.c_str(), "*", FILESYSTEM_FIND_FILES | FILESYSTEM_FIND_RELATIVE_PATHS | FILESYSTEM_FIND_HIDDEN_FILES, &files);
+	for (const FILESYSTEM_FIND_DATA& fd : files)
+	{
+		MemoryCardFileEntry entry = {};
+		std::string cleanName(fd.FileName);
+		if (fd.FileName.starts_with("_pcsx2_") || fd.FileName.length() >= sizeof(entry.entry.data.name) || !CleanMemcardFilename(cleanName.data()))
+			continue;
+
+		// An empty one is what opening the card left there when it did not find the file. Anything else is a newer save.
+		const std::string cleanPath(Path::Combine(dirPath, cleanName));
+		if (FileSystem::GetPathFileSize(cleanPath.c_str()) > 0)
+			continue;
+
+		// The name on the card goes into the metadata, before the file loses it.
+		entry.entry.data.mode = MemoryCardFileEntry::DefaultFileMode;
+		entry.entry.data.timeCreated = MemoryCardFileEntryDateTime::FromTime(fd.CreationTime);
+		entry.entry.data.timeModified = MemoryCardFileEntryDateTime::FromTime(fd.ModificationTime);
+		StringUtil::Strlcpy(reinterpret_cast<char*>(entry.entry.data.name), fd.FileName, sizeof(entry.entry.data.name));
+		const std::string metaDirName(Path::Combine(dirPath, "_pcsx2_meta"));
+		if (!FileSystem::EnsureDirectoryExists(metaDirName.c_str(), false) ||
+			!FileSystem::WriteBinaryFile(Path::Combine(metaDirName, cleanName).c_str(), entry.entry.raw, sizeof(entry.entry.raw)) ||
+			!FileSystem::RenamePath(Path::Combine(dirPath, fd.FileName).c_str(), cleanPath.c_str()))
+		{
+			Console.ErrorFmt("FolderMcd: Cannot rename '{}' in '{}'. The game will not see its contents.", fd.FileName, dirPath);
+		}
+	}
 }
 
 bool FileAccessHelper::CleanMemcardFilenameEndDotOrSpace(char* name, size_t length)

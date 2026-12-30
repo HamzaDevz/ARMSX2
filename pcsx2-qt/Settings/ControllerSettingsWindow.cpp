@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "QtHost.h"
+#include "QtUtils.h"
 #include "Settings/ControllerSettingsWindow.h"
 #include "Settings/ControllerGlobalSettingsWidget.h"
 #include "Settings/ControllerBindingWidget.h"
@@ -112,6 +113,12 @@ void ControllerSettingsWindow::onNewProfileClicked()
 	if (FileSystem::FileExists(profile_path.c_str()))
 	{
 		QMessageBox::critical(this, tr("Error"), tr("A profile with the name '%1' already exists.").arg(profile_name));
+		return;
+	}
+	if (!FileSystem::FileIsAbsent(profile_path.c_str()))
+	{
+		QMessageBox::critical(this, tr("Error"),
+			tr("The folder of the input profiles cannot be read. If it is on a card or drive that was taken out, put that back."));
 		return;
 	}
 
@@ -513,6 +520,8 @@ void ControllerSettingsWindow::createWidgets()
 		m_ui.settingsContainer->addWidget(m_hotkey_settings);
 	}
 
+	QtUtils::IgnoreWheelUnlessFocused(m_ui.settingsContainer);
+
 	m_ui.applyProfile->setEnabled(isEditingProfile());
 	m_ui.renameProfile->setEnabled(isEditingProfile());
 	m_ui.deleteProfile->setEnabled(isEditingProfile());
@@ -601,7 +610,13 @@ void ControllerSettingsWindow::switchProfile(const QString& name)
 		}
 
 		std::unique_ptr<INISettingsInterface> sif(std::make_unique<INISettingsInterface>(std::move(path)));
-		sif->Load();
+		if (!sif->Reload())
+		{
+			// Every change saves the whole profile, and here it would be an empty one.
+			QMessageBox::critical(this, tr("Error"), tr("The input profile named '%1' cannot be read.").arg(name));
+			switchProfile({});
+			return;
+		}
 		m_profile_interface = std::move(sif);
 		m_ui.currentProfile->setCurrentIndex(m_ui.currentProfile->findText(name));
 	}

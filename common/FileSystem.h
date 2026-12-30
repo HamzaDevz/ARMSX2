@@ -86,6 +86,13 @@ namespace FileSystem
 	/// Directory exists?
 	bool DirectoryExists(const char* path);
 
+	/// Is there, and can be looked into.
+	bool DirectoryIsReadable(const char* path);
+
+	/// Certain that there is no such file: the folder it belongs in can be looked into and does not have it. When this and
+	/// FileExists() are both false nobody knows, as when the file is on a card that was taken out.
+	bool FileIsAbsent(const char* path);
+
 	/// Directory does not contain any files?
 	bool DirectoryIsEmpty(const char* path);
 
@@ -164,10 +171,6 @@ namespace FileSystem
 	std::optional<std::string> ReadFileToString(std::FILE* fp);
 	bool WriteBinaryFile(const char* filename, const void* data, size_t data_length);
 	bool WriteStringToFile(const char* filename, const std::string_view sv);
-	size_t ReadFileWithProgress(std::FILE* fp, void* dst, size_t length, ProgressCallback* progress,
-		Error* error = nullptr, size_t chunk_size = 16 * 1024 * 1024);
-	size_t ReadFileWithPartialProgress(std::FILE* fp, void* dst, size_t length, ProgressCallback* progress,
-		int startPercent, int endPercent, Error* error = nullptr, size_t chunk_size = 16 * 1024 * 1024);
 	std::span<const u8> MapBinaryFileForRead(const char* filename);
 	std::span<const u8> MapBinaryFileForRead(std::FILE* fp);
 	void UnmapFile(std::span<const u8> file);

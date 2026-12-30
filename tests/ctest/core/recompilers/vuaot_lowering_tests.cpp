@@ -13,11 +13,15 @@
 #include "harness/VuTestHarness.h"
 
 #include "Config.h"
+#include "common/FPControl.h"
 #include "VU.h"
 #include "arm64/vuaot/VuAotMvuTrace.h"
 #include "arm64/vuaot/VuAotDecode.h"
 #include "arm64/vuaot/VuAotTier.h"
 #include "arm64/vuaot/VuAotRegion.h"
+#include "arm64/VuPackedAdd.h"
+
+#include "vu_packed_add_programs.h"
 
 #include <gtest/gtest.h>
 
@@ -151,11 +155,19 @@ std::vector<std::string> Compare(const VuSnapshot& ra, const VuSnapshot& rb,
 			out.emplace_back(buf);
 		}
 	}
+	// The shrinker needs the first differing byte, not just the buffer name.
+	auto compareBytes = [&](const std::string& name, const std::vector<u8>& a, const std::vector<u8>& b) {
+		if (a == b)
+			return;
+		size_t i = 0;
+		while (i < a.size() && i < b.size() && a[i] == b[i])
+			i++;
+		out.push_back(name + "+" + std::to_string(i) + ": mvu=" + std::to_string(i < a.size() ? a[i] : -1) +
+			" vuaot=" + std::to_string(i < b.size() ? b[i] : -1));
+	};
 	for (size_t w = 0; w < ra.mem_windows.size() && w < rb.mem_windows.size(); w++)
-		if (ra.mem_windows[w].bytes != rb.mem_windows[w].bytes)
-			out.emplace_back("VU memory differs");
-	if (pa != pb)
-		out.emplace_back("GIF path 1 bytes differ");
+		compareBytes("VU memory " + std::to_string(ra.mem_windows[w].addr), ra.mem_windows[w].bytes, rb.mem_windows[w].bytes);
+	compareBytes("GIF path 1", pa, pb);
 	return out;
 }
 
@@ -294,6 +306,50 @@ TEST(VuAotLowering, ViBackupSurvivesHomeWriteback)
 	ExpectIdentical(p);
 }
 
+// OPMULA / OPMSUB at every dest field, with I live-in or loaded by an I-bit
+// pair at any distance from the op (its own pair included), over special values.
+TEST(VuAotLowering, OpOpsReadI)
+{
+	static const u32 kI[] = {0x00000000, 0x80000000, 0x3f800000, 0xc0400000, 0x7f800000, 0xff7fffff,
+		0x7fffffff, 0x00000001, 0x358637bd};
+	std::mt19937 rng(20261221);
+	auto R = [&](u32 n) { return static_cast<u32>(rng() % n); };
+	auto vf = [&]() { return 1 + R(8); };
+	for (u32 iter = 0; iter < 48; iter++)
+	{
+		std::vector<VuOp> p;
+		p.push_back(L(VIADDIU_L(vi::vi9, vi::vi0, 0xFF)));
+		p.push_back(U(VMULA_U(mask::xyzw, vf(), vf())));
+		for (int k = 0; k < 10; k++)
+		{
+			const u32 m = R(16) << 21;
+			VuOp op = U(VNOP_U());
+			switch (R(4))
+			{
+				case 0: op.upper = VOPMULA_U(m, vf(), vf()); break;
+				case 1: op.upper = VOPMSUB_U(m, vf(), vf(), vf()); break;
+				case 2: op.upper = VMULi_U(m, vf(), vf()); break;
+				default: break;
+			}
+			switch (R(5))
+			{
+				case 0:
+				case 1: op.lower = kI[R(std::size(kI))]; op.upper |= bits::I; break;
+				case 2: op.lower = VFMAND_L(vi::vi1, vi::vi9); break;
+				case 3: op.lower = VFSAND_L(vi::vi2, 0x3); break;
+				default: break;
+			}
+			p.push_back(op);
+		}
+		p.push_back(EBit(L(VFMAND_L(vi::vi6, vi::vi9))));
+		const u32 liveI = kI[iter % std::size(kI)];
+		ExpectIdentical(p, [iter, liveI](VuTestHarness& h) {
+			SeedSpecials(h, 2000 + iter);
+			h.SetVi(REG_I, liveI);
+		});
+	}
+}
+
 // Every FMAC form and dest-field shape over special values, with MAC and
 // status readers so microVU writes the flag instances too.
 static void FmacFormsOverSpecialsBody();
@@ -337,6 +393,197 @@ static void FmacFormsOverSpecialsBody()
 				h.SetQ(0x3f000000 + seed);
 				h.SetVi(REG_I, (seed & 1) ? 0x7f800000 : 0x40400000);
 			});
+		}
+	}
+}
+
+static void RunVectorBody(VuTestHarness& h, bool aot)
+{
+	if (!aot)
+	{
+		h.RunNoDiff();
+		return;
+	}
+	TierScope t(1);
+	t.tier.schedule = true;
+	h.RunNoDiff();
+	EXPECT_GT(t.tier.Blocks(), 0u);
+	EXPECT_EQ(t.tier.Lowered(), t.tier.Blocks());
+}
+
+TEST(VuAotLowering, FtoiSaturationAndMasks)
+{
+	constexpr u32 fractionalBits[] = {0, 4, 12, 15};
+	for (u32 op = 0; op < 4; op++)
+	{
+		const u32 scale = fractionalBits[op] << 23;
+		for (int mode : {0, 1, 2, 3})
+		{
+			auto run = [&](int vu, bool aot) {
+				SCOPED_TRACE(testing::Message() << "VU" << vu << " aot=" << aot
+					<< " FTOI" << fractionalBits[op] << " clamp=" << mode);
+				VuTestHarness h(vu);
+				h.SetVuClampMode(mode);
+				// Last representable numbers before saturation, and the endpoints.
+				h.SetVfBits(1, 0x4effffff - scale, 0xceffffff - scale, 0x4f000000 - scale, 0xcf000000 - scale);
+				h.SetVfBits(2, 0x7f800001, 0xff800001, 0x7fffffff, 0xffffffff);
+				h.SetVfBits(3, 0x3fe00000 - scale, 0xbfe00000 - scale, 0x7f800000, 0xff800000);
+				h.SetVfBits(4, 0, 0x80000000, 1, 0x807fffff);
+				h.LoadProgram({
+					U(UpperFD(mask::xyzw, 5, 1, 0x05, op)),
+					U(UpperFD(mask::xyzw, 2, 2, 0x05, op)),
+					U(UpperFD(mask::xyzw, 6, 3, 0x05, op)),
+					U(UpperFD(mask::xyzw, 4, 4, 0x05, op)),
+					EBit(U(UpperFD(mask::x | mask::w, 3, 3, 0x05, op))),
+				});
+				RunVectorBody(h, aot);
+				const u32 expected[][4] = {
+					{0x7fffffff, 0x80000000, 0x7fffffff, 0x80000000},
+					{1, 0xbfe00000 - scale, 0x7f800000, 0x80000000},
+					{0, 0, 0, 0},
+					{0x7fffff80, 0x80000080, 0x7fffffff, 0x80000000},
+					{1, 0xffffffff, 0x7fffffff, 0x80000000},
+				};
+				for (u32 r = 2; r <= 6; r++)
+					for (u32 lane = 0; lane < 4; lane++)
+						EXPECT_EQ(h.JitSnapshot().regs.VF[r].UL[lane], expected[r - 2][lane])
+							<< "vf" << r << " lane " << lane;
+			};
+			run(0, false);
+			run(1, false);
+			run(1, true);
+		}
+	}
+}
+
+TEST(VuAotLowering, MaxMiniAliasedOperands)
+{
+	for (int mode : {1, 3})
+	{
+		auto run = [&](int vu, bool aot) {
+			SCOPED_TRACE(testing::Message() << "VU" << vu << " aot=" << aot << " clamp=" << mode);
+			VuTestHarness h(vu);
+			h.SetVuClampMode(mode);
+			h.SetVfBits(1, 0xffffffff, 0x80000000, 0x7fffffff, 0xbf800000);
+			h.SetVfBits(2, 0xff800000, 0, 0x7f800000, 0xc0000000);
+			h.LoadProgram({
+				U(VMAX_U(mask::xyzw, 3, 1, 2)),
+				U(VMINI_U(mask::xyzw, 4, 1, 2)),
+				U(VMINI_U(mask::xyzw, 5, 1, 1)),
+				U(VMAX_U(mask::x, 1, 1, 2)),
+				U(VMINI_U(mask::y, 2, 1, 2)),
+				U(VMAXx_U(mask::w, 4, 3, 4)),
+				EBit(U(VMINI_U(mask::x | mask::z, 3, 3, 4))),
+			});
+			RunVectorBody(h, aot);
+			constexpr u32 expected[][4] = {
+				{0xff800000, 0x80000000, 0x7fffffff, 0xbf800000},
+				{0xff800000, 0x80000000, 0x7f800000, 0xc0000000},
+				{0xffffffff, 0, 0x7f800000, 0xbf800000},
+				{0xffffffff, 0x80000000, 0x7f800000, 0xbf800000},
+				{0xffffffff, 0x80000000, 0x7fffffff, 0xbf800000},
+			};
+			for (u32 r = 1; r <= 5; r++)
+				for (u32 lane = 0; lane < 4; lane++)
+					EXPECT_EQ(h.JitSnapshot().regs.VF[r].UL[lane], expected[r - 1][lane])
+						<< "vf" << r << " lane " << lane;
+		};
+		run(0, false);
+		run(1, false);
+		run(1, true);
+	}
+}
+
+// Start at four MADDq outputs measured on an SCPH-30001. This isolates
+// the three consumers from any difference in how the product was rounded.
+TEST(VuAotLowering, MiniMaxFtoiConsoleChain)
+{
+	for (bool aot : {false, true})
+	{
+		SCOPED_TRACE(aot ? "VU AOT" : "microVU");
+		VuTestHarness h(1);
+		h.SetVi(REG_I, 0x437f0000); // 255
+		h.SetVfBits(1, 0x3f80a3d7, 0x3f7eb852, 0xfba3d709, 0x7f80a3d6);
+		h.LoadProgram({
+			U(VMINIi_U(mask::xyzw, 2, 1)),
+			U(VMAXx_U(mask::xyzw, 3, 2, 0)),
+			EBit(U(VFTOI4_U(mask::xyzw, 4, 3))),
+		});
+		RunVectorBody(h, aot);
+		constexpr u32 expected[][4] = {
+			{0x3f80a3d7, 0x3f7eb852, 0xfba3d709, 0x437f0000},
+			{0x3f80a3d7, 0x3f7eb852, 0, 0x437f0000},
+			{16, 15, 0, 4080},
+		};
+		for (u32 r = 2; r <= 4; r++)
+			for (u32 lane = 0; lane < 4; lane++)
+				EXPECT_EQ(h.JitSnapshot().regs.VF[r].UL[lane], expected[r - 2][lane])
+					<< "vf" << r << " lane " << lane;
+	}
+}
+
+TEST(VuAotLowering, ItofRoundingAndMasks)
+{
+	// Expected binary32 words before scaling. Both signs of 2^24 + 1
+	// are halfway cases, and INT_MAX rounds across an exponent boundary.
+	struct Case
+	{
+		FPRoundMode mode;
+		u32 positive, negative, maximum;
+	};
+	constexpr Case cases[] = {
+		{FPRoundMode::Nearest,          0x4b800000, 0xcb800000, 0x4f000000},
+		{FPRoundMode::NegativeInfinity, 0x4b800000, 0xcb800001, 0x4effffff},
+		{FPRoundMode::PositiveInfinity, 0x4b800001, 0xcb800000, 0x4f000000},
+		{FPRoundMode::ChopZero,         0x4b800000, 0xcb800000, 0x4effffff},
+	};
+	constexpr u32 fractionalBits[] = {0, 4, 12, 15};
+	for (const Case& c : cases)
+	{
+		for (u32 op = 0; op < 4; op++)
+		{
+			const u32 scale = fractionalBits[op] << 23;
+			auto run = [&](int vuIndex, bool aot) {
+				SCOPED_TRACE(testing::Message() << "VU" << vuIndex << " aot=" << aot
+					<< " ITOF" << fractionalBits[op] << " mode=" << static_cast<int>(c.mode));
+				VuTestHarness h(vuIndex);
+				h.SetVfBits(1, 0x01000001, 0xfeffffff, 0x7fffffff, 0x80000000);
+				h.SetVfBits(2, 0, 1, 0xffffffff, 0x01000002);
+				h.LoadProgram({
+					U(UpperFD(mask::xyzw, 3, 1, 0x04, op)),
+					U(UpperFD(mask::xyzw, 2, 2, 0x04, op)),
+					EBit(U(UpperFD(mask::x | mask::z, 1, 1, 0x04, op))),
+				});
+				auto& fpcr = vuIndex ? EmuConfig.Cpu.VU1FPCR : EmuConfig.Cpu.VU0FPCR;
+				const auto saved = fpcr;
+				fpcr.SetRoundMode(c.mode);
+				if (aot)
+				{
+					TierScope t(vuIndex);
+					t.tier.schedule = true;
+					h.RunNoDiff();
+					EXPECT_GT(t.tier.Blocks(), 0u);
+					EXPECT_EQ(t.tier.Lowered(), t.tier.Blocks());
+				}
+				else
+				{
+					h.RunNoDiff();
+				}
+				fpcr = saved;
+
+				const u32 expected[][4] = {
+					{c.positive - scale, 0xfeffffff, c.maximum - scale, 0x80000000},
+					{0, 0x3f800000 - scale, 0xbf800000 - scale, 0x4b800001 - scale},
+					{c.positive - scale, c.negative - scale, c.maximum - scale, 0xcf000000 - scale},
+				};
+				for (u32 r = 1; r <= 3; r++)
+					for (u32 lane = 0; lane < 4; lane++)
+						EXPECT_EQ(h.JitSnapshot().regs.VF[r].UL[lane], expected[r - 1][lane])
+							<< "vf" << r << " lane " << lane;
+			};
+			run(0, false);
+			run(1, false);
+			run(1, true);
 		}
 	}
 }
@@ -649,6 +896,80 @@ TEST(VuAotLowering, BalAtTheTopLinksPastIt)
 	}
 }
 
+// Keep pair addresses in regions. Only the pressure generator makes
+// straight-line programs where removing a whole pair is safe.
+template <typename Replay>
+static void ShrinkProgram(std::vector<VuOp>& p, const std::vector<std::string>& original, bool straight, Replay replay)
+{
+	if (original.empty())
+		return;
+	const std::string first = original.front();
+	auto accept = [&](std::vector<VuOp> candidate) {
+		const auto result = replay(candidate);
+		if (result.diffs.empty() || result.diffs.front() != first)
+			return false;
+		p.swap(candidate);
+		return true;
+	};
+	constexpr u32 controls = bits::I | bits::E | bits::M | bits::D | bits::T;
+	for (bool changed = true; changed;)
+	{
+		changed = false;
+		for (size_t i = 2; i < p.size(); i++)
+		{
+			const u32 flags = p[i].upper & controls;
+			const u32 op = p[i].lower >> 25;
+			const bool control = Classify(p[i].lower) == LowerKind::Branch || op == 0x08 || op == 0x09;
+			if (straight && !flags && !control)
+			{
+				auto q = p;
+				q.erase(q.begin() + i);
+				if (accept(q))
+				{
+					changed = true;
+					i--;
+					continue;
+				}
+			}
+			if (p[i].upper != (flags | VNOP_U()))
+			{
+				auto q = p;
+				q[i].upper = flags | VNOP_U();
+				changed |= accept(q);
+			}
+			if (!(flags & bits::I) && !control && p[i].lower != kNopL)
+			{
+				auto q = p;
+				q[i].lower = kNopL;
+				changed |= accept(q);
+			}
+		}
+	}
+}
+
+TEST(VuAotLowering, ShrinkPreservesControlsAndFirstDifference)
+{
+	const u32 add = VADD_U(mask::xyzw, 3, 1, 2);
+	const u32 branch = VIBNE_L(vi::vi2, vi::vi0, -2);
+	std::vector<VuOp> p = {NopPair(), NopPair(), IBit(P(0x40000000, add)),
+		P(branch, add), EBit(U(add)), U(add)};
+	const std::vector<std::string> original = {"VF+48: mvu=00000001 vuaot=00000000"};
+	ShrinkProgram(p, original, false, [&](const std::vector<VuOp>& q) {
+		Outcome o;
+		o.diffs = original;
+		if (q[3].upper != add)
+			o.diffs.insert(o.diffs.begin(), "another difference");
+		return o;
+	});
+	ASSERT_EQ(p.size(), 6u);
+	EXPECT_EQ(p[2].lower, 0x40000000u);
+	EXPECT_EQ(p[2].upper, VNOP_U() | bits::I);
+	EXPECT_EQ(p[3].lower, branch);
+	EXPECT_EQ(p[3].upper, add);
+	EXPECT_EQ(p[4].upper, VNOP_U() | bits::E);
+	EXPECT_EQ(p[5].upper, VNOP_U());
+}
+
 // Long straight blocks over every VF register: enough live values that the
 // allocator spills and reloads, with every broadcast form, partial writes,
 // moves and flag readers in between.
@@ -710,14 +1031,15 @@ static void PressureFuzzBody()
 		{
 			programs++;
 			// odd programs also run with small register pools
-			const Outcome o = RunBoth(
-				p, fh,
-				[iter](VuTestHarness& h) {
-					SeedSpecials(h, 5000 + iter);
-					for (int r = 12; r < 32; r++)
-						h.SetVf(r, 1.0f + r, -0.5f * r, 0.25f + r, 3.0f - r);
-				},
-				-1, false, (iter & 1) ? 12 : 0, (iter & 1) ? 8 : 0);
+			const auto seed = [iter](VuTestHarness& h) {
+				SeedSpecials(h, 5000 + iter);
+				for (int r = 12; r < 32; r++)
+					h.SetVf(r, 1.0f + r, -0.5f * r, 0.25f + r, 3.0f - r);
+			};
+			const auto replay = [&](const std::vector<VuOp>& prog) {
+				return RunBoth(prog, fh, seed, -1, false, (iter & 1) ? 12 : 0, (iter & 1) ? 8 : 0);
+			};
+			const Outcome o = replay(p);
 			blocks += o.blocks;
 			lowered += o.lowered;
 			if (!o.declined.empty())
@@ -728,48 +1050,8 @@ static void PressureFuzzBody()
 				ADD_FAILURE() << "iter " << iter << " flagHack=" << fh << " declined: " << o.declined << "\n" << Join(o.diffs, 6);
 				if (getenv("VUAOT_SHRINK"))
 				{
-					// Delete pairs, then NOP out halves, while the program still fails.
-					const auto seed = [iter](VuTestHarness& h) {
-						SeedSpecials(h, 5000 + iter);
-						for (int r = 12; r < 32; r++)
-							h.SetVf(r, 1.0f + r, -0.5f * r, 0.25f + r, 3.0f - r);
-					};
 					std::vector<VuOp> q = p;
-					for (bool changed = true; changed;)
-					{
-						changed = false;
-						for (size_t k = 2; k + 1 < q.size(); k++)
-						{
-							{
-								std::vector<VuOp> r = q;
-								r.erase(r.begin() + static_cast<long>(k));
-								if (!RunBoth(r, fh, seed).diffs.empty())
-								{
-									q = r;
-									changed = true;
-									k--;
-									continue;
-								}
-							}
-							for (int part = 0; part < 2; part++)
-							{
-								VuOp t = q[k];
-								if (part == 0 && t.upper != VNOP_U())
-									t.upper = VNOP_U();
-								else if (part == 1 && t.lower != kNopL)
-									t.lower = kNopL;
-								else
-									continue;
-								std::vector<VuOp> r = q;
-								r[k] = t;
-								if (!RunBoth(r, fh, seed).diffs.empty())
-								{
-									q = r;
-									changed = true;
-								}
-							}
-						}
-					}
+					ShrinkProgram(q, o.diffs, true, replay);
 					std::string listing;
 					for (size_t k = 0; k < q.size(); k++)
 					{
@@ -791,7 +1073,7 @@ static void PressureFuzzBody()
 						hex += buf;
 					}
 					std::printf("shrunk iter %d fh=%d seed=%d hex=%s\n%s%s\n", iter, fh, 5000 + iter, hex.c_str(), listing.c_str(),
-						Join(RunBoth(q, fh, seed).diffs, 6).c_str());
+						Join(replay(q).diffs, 6).c_str());
 				}
 			}
 		}
@@ -2220,15 +2502,27 @@ TEST(VuAotRegion, HandoffMutationRepros)
 		for (int mutated = 0; mutated < 2; mutated++)
 		{
 			g_handoffMutation = mutated ? static_cast<M>(c.mutation) : guard.saved;
-			const RegionOutcome o = RunRegion(p, c.flagHack, [&c](VuTestHarness& h) {
+			const auto setup = [&c](VuTestHarness& h) {
 				if (c.iter & 1)
 					SeedSparse(h, 4000 + c.iter);
 				else
 					SeedSpecials(h, 4000 + c.iter);
 				h.SetVi(2, 8);
-			}, c.budget == 0, 14, false, nullptr, c.budget);
+			};
+			const auto replay = [&](const std::vector<VuOp>& q) {
+				return RunRegion(q, c.flagHack, setup, c.budget == 0, 14, false, nullptr, c.budget);
+			};
+			const RegionOutcome o = replay(p);
 			if (mutated)
-				EXPECT_FALSE(o.diffs.empty()) << "iter " << c.iter << ": mutation " << c.mutation << " went unnoticed";
+			{
+				ASSERT_FALSE(o.diffs.empty()) << "iter " << c.iter << ": mutation " << c.mutation << " went unnoticed";
+				auto reduced = p;
+				ShrinkProgram(reduced, o.diffs, false, replay);
+				const auto check = replay(reduced);
+				ASSERT_GT(check.regions, 0u);
+				ASSERT_FALSE(check.diffs.empty());
+				EXPECT_EQ(check.diffs.front(), o.diffs.front());
+			}
 			else
 				EXPECT_TRUE(o.diffs.empty()) << "iter " << c.iter << " budget " << c.budget << "\n" << Join(o.diffs, 8);
 		}
@@ -2675,29 +2969,12 @@ TEST(VuAotRegion, Repro)
 	};
 	if (getenv("VUAOT_REGION_SHRINK"))
 	{
-		// Drop every operation the failure survives losing (loop control stays).
-		const auto control = [](u32 lo) {
-			const u32 op = lo >> 25;
-			return Classify(lo) == LowerKind::Branch || op == 0x08 || op == 0x09 || lo == (0x8000033c);
+		const auto replay = [&](const std::vector<VuOp>& q) {
+			return RunRegion(q, fh, setup, budget == 0, 14, false, nullptr, budget);
 		};
-		const auto fails = [&](const std::vector<VuOp>& q) { return !RunRegion(q, fh, setup, budget == 0, 14, false, nullptr, budget).diffs.empty(); };
-		for (size_t i = 2; i + 1 < p.size(); i++)
-		{
-			if (p[i].upper != VNOP_U())
-			{
-				std::vector<VuOp> q = p;
-				q[i].upper = VNOP_U();
-				if (fails(q))
-					p = q;
-			}
-			if (!control(p[i].lower))
-			{
-				std::vector<VuOp> q = p;
-				q[i].lower = kNopL;
-				if (fails(q))
-					p = q;
-			}
-		}
+		const auto original = replay(p);
+		ASSERT_FALSE(original.diffs.empty()) << "the original program does not reproduce";
+		ShrinkProgram(p, original.diffs, false, replay);
 		std::string hex2;
 		for (const VuOp& op : p)
 		{
@@ -2864,6 +3141,119 @@ TEST(VuAotLowering, MaddClampsCachedAcc)
 	}
 }
 
+// Adds that pack an integer into a float take the PS2's adder in vu-aot as in
+// microVU (VuPackedAdd.h; vu_packed_add_tests.cpp scores microVU against the
+// interpreter). The loops of that test, under every cycle budget, so runs are
+// handed to microVU and back in the middle of the loop.
+static void PackedAddLoopsBody();
+TEST(VuAotRegion, PackedAddLoops) { PackedAddLoopsBody(); }
+static void PackedAddLoopsBody()
+{
+	for (bool fh : {true, false})
+		for (const u32 passes : {1u, 2u, 3u, 9u})
+		{
+			const std::vector<VuOp> progs[] = {
+				packed::PipelinedLoop(passes), packed::PipelinedLoop(passes, 0x4B00007Fu, true),
+				packed::ConstantFromAnEarlierBlock(passes), packed::ConstantFromTheEndOfTheLoop(passes)};
+			for (size_t k = 0; k < std::size(progs); k++)
+			{
+				SCOPED_TRACE("program " + std::to_string(k) + " passes " + std::to_string(passes) + " flagHack=" + std::to_string(fh));
+				const Outcome b = RunBoth(progs[k], fh, packed::SeedPacked);
+				EXPECT_TRUE(b.diffs.empty()) << Join(b.diffs);
+				EXPECT_EQ(b.lowered, b.blocks) << b.declined;
+				for (u32 budget = 0; budget <= (passes == 9 ? 100u : 12u); budget++)
+				{
+					const RegionOutcome o = RunRegion(progs[k], fh, packed::SeedPacked, false, 14, false, nullptr, budget);
+					EXPECT_GT(o.regions, 0u);
+					ASSERT_TRUE(o.diffs.empty()) << "budget " << budget << "\n" << Join(o.diffs);
+				}
+			}
+		}
+}
+
+// Random programs of adds, limits and I loads with branches among them.
+static void PackedAddFuzzBody();
+TEST(VuAotRegion, PackedAddFuzz) { PackedAddFuzzBody(); }
+static void PackedAddFuzzBody()
+{
+	std::mt19937 rng(20261224);
+	auto R = [&](u32 n) { return static_cast<u32>(rng() % n); };
+	auto vf = [&]() { return 1 + R(12); };
+	auto msk = [&]() { return R(3) ? mask::xyzw : (R(15) + 1) << 21; };
+	static const u32 kI[] = {packed::kLimit, packed::kLimit, 0x4B00007Fu, 0x4B7FFFFFu, packed::kPlain, 0x4A8000FFu, 0x4B8000FFu, packed::kColour[1]};
+	u32 regions = 0, packing = 0;
+	for (int iter = 0; iter < 150; iter++)
+	{
+		std::vector<VuOp> p;
+		p.push_back(packed::LoadI(kI[R(8)]));
+		p.push_back(L(VIADDIU_L(vi::vi1, vi::vi0, static_cast<u16>(1 + R(6)))));
+		const size_t head = p.size();
+		const u32 len = 6 + R(24);
+		u32 lastBranch = 0;
+		for (u32 i = 0; i < len; i++)
+		{
+			u32 up = VNOP_U(), lo = kNopL;
+			switch (R(14))
+			{
+				case 0: up = VADD_U(msk(), vf(), 31, vf()); break;
+				case 1: up = VADD_U(msk(), vf(), vf(), 31); break;
+				case 2: up = VSUB_U(msk(), vf(), 31, vf()); break;
+				case 3: up = VADDAx_U(mask::xyzw, 31, 0); break;
+				case 4: up = VMADD_U(msk(), vf(), 30, vf()); break;
+				case 5: up = VMSUBx_U(msk(), vf(), 30, vf()) + R(4); break;
+				case 6: up = VADDx_U(msk(), vf(), 31, vf()) + R(4); break;
+				case 7: up = VADDi_U(msk(), vf(), 31); break;
+				case 8: case 9: case 10: up = VMINIi_U(msk(), vf(), vf()); break;
+				case 11: up = VMAXi_U(msk(), vf(), vf()); break;
+				case 12: up = VMUL_U(msk(), vf(), 30, vf()); break;
+				default: break;
+			}
+			if (R(5) == 0)
+			{
+				p.push_back(packed::LoadI(kI[R(8)], up));
+				continue;
+			}
+			switch (R(10))
+			{
+				case 0: lo = VLQ_L(msk(), vf(), vi::vi0, static_cast<s16>(0x10 + R(8))); break;
+				case 1: lo = VSQ_L(msk(), vf(), vi::vi0, static_cast<s16>(0x20 + R(8))); break;
+				case 2: lo = VMOVE_L(msk(), vf(), vf()); break;
+				case 3:
+					if (i + 5 < len && i >= lastBranch + 4)
+					{
+						lo = VIBEQ_L(R(2) ? vi::vi1 : vi::vi2, vi::vi0, static_cast<s16>(2 + R(2)));
+						lastBranch = i;
+					}
+					break;
+				default: break;
+			}
+			p.push_back(VuOp{lo, up});
+		}
+		p.push_back(L(VISUBIU_L(vi::vi1, vi::vi1, 1)));
+		p.push_back(L(VIBNE_L(vi::vi1, vi::vi0, static_cast<s16>(static_cast<int>(head) - static_cast<int>(p.size()) - 1))));
+		p.push_back(R(2) ? packed::LoadI(kI[R(8)]) : U(VMINIi_U(mask::xyzw, vf(), vf())));
+		p.push_back(EBit(U(VMINIi_U(mask::xyzw, vf(), vf()))));
+		const auto seed = [iter](VuTestHarness& h) {
+			packed::SeedPacked(h);
+			for (u32 r = 1; r <= 12; r++)
+				h.SetVfBits(r, packed::kColour[(r + iter) & 3], packed::kColour[(r >> 1) & 3], packed::kColour[(r >> 2) & 3], 0x41200000u);
+		};
+		const bool fh = iter & 1;
+		const Outcome b = RunBoth(p, fh, seed, -1, false, (iter & 2) ? 12 : 0, (iter & 2) ? 8 : 0);
+		ASSERT_TRUE(b.diffs.empty()) << "iter " << iter << " hex=" << Hex(p) << "\n" << Join(b.diffs);
+		EXPECT_EQ(b.lowered, b.blocks) << b.declined;
+		const RegionOutcome o = RunRegion(p, fh, seed, false, 14, false, nullptr, 1 + R(80));
+		ASSERT_TRUE(o.diffs.empty()) << "iter " << iter << " hex=" << Hex(p) << "\n" << Join(o.diffs);
+		regions += o.regions;
+		const std::vector<VuOp> micro = [&] { auto q = p; q.resize(2048); return q; }();
+		VuPackedAdd::Finder finder;
+		finder.Find({reinterpret_cast<const u32*>(micro.data()), 2048, static_cast<u32>(head), 4, false, true, nullptr});
+		packing += !finder.Adds().empty();
+	}
+	EXPECT_GT(regions, 100u);
+	EXPECT_GT(packing, 30u); // enough of the programs hold an add that packs
+}
+
 // Every lowering and region test again under clamp modes 0, 2 and 3: mode 0
 // clamps nothing, modes 2 and 3 clamp every FMAC step's operands (mode 3
 // sign-preservingly) and mode 2 its results, and at both MADD clamps
@@ -2889,6 +3279,8 @@ TEST(VuAotLowering, ClampModes)
 		RegionLoopMapsBody();
 		RegionStickyAccumulationBody();
 		RegionStickyFuzzBody();
+		PackedAddLoopsBody();
+		PackedAddFuzzBody();
 		g_clampMode = -1;
 	}
 }

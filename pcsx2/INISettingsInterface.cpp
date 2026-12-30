@@ -1,20 +1,25 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "Host.h"
 #include "INISettingsInterface.h"
 
 #include "common/Error.h"
 #include "common/FileSystem.h"
+#include "common/Path.h"
 #include "common/Console.h"
 #include "common/StringUtil.h"
 
 #include <algorithm>
 #include <iterator>
 #include <mutex>
+#include <optional>
 
 #ifdef _WIN32
 #include <io.h> // _mktemp_s
 #else
+#include <cerrno>
+#include <sys/stat.h>
 #include <stdlib.h> // mktemp
 #include <sys/stat.h> // fchmod
 #include <unistd.h>
@@ -76,7 +81,7 @@ INISettingsInterface::INISettingsInterface(std::string filename)
 
 INISettingsInterface::~INISettingsInterface()
 {
-	if (m_dirty)
+	if (m_dirty && m_save_on_destroy)
 		Save();
 }
 
@@ -86,21 +91,116 @@ bool INISettingsInterface::Load()
 		return false;
 
 	std::unique_lock lock(s_ini_load_save_mutex);
-	SI_Error err = SI_FAIL;
+	SI_Error err = SI_FILE;
 	auto fp = FileSystem::OpenManagedCFile(m_filename.c_str(), "rb");
 	if (fp)
 		err = m_ini.LoadFile(fp.get());
 
+	// A file that was read and makes no sense may be replaced.
+	const bool absent = (err == SI_FILE && FileSystem::FileIsAbsent(m_filename.c_str()));
+	m_file_unread = (err == SI_FILE && !absent);
+	m_was_level |= (err == SI_OK || absent);
 	return (err == SI_OK);
 }
 
-bool INISettingsInterface::Save(Error* error)
+#ifndef _WIN32
+bool INISettingsInterface::LoadForEdit()
+{
+	m_save_on_destroy = false;
+	if (m_filename.empty())
+		return false;
+
+	std::unique_lock lock(s_ini_load_save_mutex);
+	m_file_unread = !FileSystem::FileIsAbsent(m_filename.c_str());
+	m_was_level |= !m_file_unread;
+	if (!m_file_unread)
+		return true;
+
+	struct stat info;
+	if (lstat(m_filename.c_str(), &info) != 0)
+		return false;
+	if (!S_ISREG(info.st_mode) || static_cast<size_t>(info.st_size) > SI_MAX_FILE_SIZE)
+		return false;
+
+	const auto data = FileSystem::ReadFileToString(m_filename.c_str());
+	if (!data || data->size() != static_cast<size_t>(info.st_size) || data->find('\0') != std::string::npos)
+		return false;
+
+	// SimpleIni silently skips broken lines. Reject them before a rewrite
+	// would permanently lose keys or move them into the previous section.
+	std::string_view text(*data);
+	if (text.starts_with("\xef\xbb\xbf"))
+		text.remove_prefix(3);
+	for (std::string_view line : StringUtil::SplitString(text, '\n'))
+	{
+		line = StringUtil::StripWhitespace(line);
+		if (line.empty() || line.front() == ';' || line.front() == '#')
+			continue;
+		if (line.front() == '[')
+		{
+			if (line.size() < 3 || line.find(']') != line.size() - 1)
+				return false;
+		}
+		else if (const auto eq = line.find('='); eq == 0 || eq == std::string_view::npos)
+		{
+			return false;
+		}
+	}
+	m_file_unread = m_ini.LoadData(data->data(), data->size()) != SI_OK;
+	m_was_level |= !m_file_unread;
+	return !m_file_unread;
+}
+#endif
+
+bool INISettingsInterface::Reload()
+{
+	m_save_on_destroy = false;
+	std::unique_lock lock(s_ini_load_save_mutex);
+	if (FileSystem::FileIsAbsent(m_filename.c_str()))
+	{
+		m_file_unread = m_file_unread && !m_was_level;
+		m_was_level = !m_file_unread;
+		return m_was_level;
+	}
+
+	const std::optional<std::string> text = FileSystem::ReadFileToString(m_filename.c_str());
+
+	// Parsed on the side first: a file that cannot be read must not leave this empty.
+	m_file_unread = !text || CSimpleIniA(true, true).LoadData(*text) != SI_OK;
+	if (m_file_unread)
+		return false;
+
+	m_ini.Reset();
+	m_file_unread = m_ini.LoadData(*text) != SI_OK; // out of memory
+	m_was_level = !m_file_unread;
+	return m_was_level;
+}
+
+bool INISettingsInterface::MayReplaceFile(Error* error) const
 {
 	if (m_filename.empty())
 	{
 		Error::SetStringView(error, "Filename is not set.");
 		return false;
 	}
+	const std::string folder(Path::GetDirectory(m_filename));
+	if (!m_file_unread && (folder.empty() || FileSystem::DirectoryIsReadable(folder.c_str())))
+		return true;
+
+	Console.Warning("'%s' cannot be read; it stays as it is.", m_filename.c_str());
+	if (error) // not from the destructor, which can run after the translations are gone
+	{
+		error->SetStringView(TRANSLATE_SV("INISettingsInterface",
+			"The settings file cannot be read. It stays as it is, and the change was not saved. "
+			"If it is on a card or drive that was taken out, put that back."));
+	}
+	return false;
+}
+
+bool INISettingsInterface::Save(Error* error)
+{
+	if (!MayReplaceFile(error))
+		return false;
 
 	std::unique_lock lock(s_ini_load_save_mutex);
 	std::string temp_filename;
@@ -109,7 +209,9 @@ bool INISettingsInterface::Save(Error* error)
 	if (fp)
 	{
 		err = m_ini.SaveFile(fp, false);
-		std::fclose(fp);
+		const bool failed = std::ferror(fp) != 0;
+		if (std::fclose(fp) != 0 || failed)
+			err = SI_FILE;
 
 		if (err != SI_OK)
 		{
@@ -133,12 +235,50 @@ bool INISettingsInterface::Save(Error* error)
 	}
 
 	m_dirty = false;
+	m_was_level = true;
 	return true;
+}
+
+bool INISettingsInterface::SaveOrDelete(Error* error)
+{
+	RemoveEmptySections();
+	if (!IsEmpty())
+		return Save(error);
+
+	if (!MayReplaceFile(error) ||
+		(FileSystem::FileExists(m_filename.c_str()) && !FileSystem::DeleteFilePath(m_filename.c_str(), error)))
+	{
+		return false;
+	}
+
+	m_dirty = false;
+	return true;
+}
+
+void INISettingsInterface::ApplyChanges(const INISettingsInterface& before, const INISettingsInterface& after)
+{
+	for (const INISettingsInterface* side : {&before, &after})
+	{
+		std::list<CSimpleIniA::Entry> sections;
+		side->m_ini.GetAllSections(sections);
+		for (const CSimpleIniA::Entry& section : sections)
+		{
+			std::list<CSimpleIniA::Entry> keys;
+			side->m_ini.GetAllKeys(section.pItem, keys);
+			for (const CSimpleIniA::Entry& key : keys)
+			{
+				const std::vector<std::string> value = after.GetStringList(section.pItem, key.pItem);
+				if (value != before.GetStringList(section.pItem, key.pItem))
+					SetStringList(section.pItem, key.pItem, value); // no value deletes the key
+			}
+		}
+	}
 }
 
 void INISettingsInterface::Clear()
 {
 	m_ini.Reset();
+	m_file_unread = false;
 }
 
 bool INISettingsInterface::IsEmpty()

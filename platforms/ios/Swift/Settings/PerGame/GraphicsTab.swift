@@ -9,7 +9,8 @@ struct GraphicsTab: View {
     @State private var settings = SettingsStore.shared
 
     // The game file stores the name, the base settings page works with the number.
-    private static let aspectNames = [1: "Auto 4:3/3:2", 2: "4:3", 3: "16:9", 4: "10:7", 0: "Stretch"]
+    fileprivate static let aspectNames = [1: "Auto 4:3/3:2", 2: "4:3", 3: "16:9", 4: "10:7", 5: "21:9", 6: "20:9", 7: "19.5:9",
+                                       8: "Custom", 0: "Stretch"]
     private static let aspectOptions = SettingsOptions.aspectRatio.map {
         (id: aspectNames[$0.id] ?? "", title: $0.title)
     }
@@ -38,8 +39,19 @@ struct GraphicsTab: View {
     private var picture: some View {
         PerGameGroup("Picture") {
             PerGamePicker("Internal Resolution", id: "per-game.graphics.internal-resolution",
-                          selection: $draft.upscaleMultiplier, same: -1, global: settings.upscaleMultiplier,
-                          options: UpscaleOptions.all)
+                          selection: resolutionChoice, same: -1, global: settings.upscaleMultiplier,
+                          globalTitle: UpscaleOptions.isListed(settings.upscaleMultiplier) ? nil
+                              : "\(settings.localized("Custom")) \(Int((settings.upscaleMultiplier * 100).rounded()))%",
+                          options: UpscaleOptions.all + [(id: UpscaleOptions.custom, title: "Custom")])
+            if draft.showsCustomResolution {
+                NumberRow(.customResolution, value: Binding(
+                    get: { Int((draft.upscaleMultiplier * 100).rounded()) },
+                    set: {
+                        draft.customResolutionPicked = true
+                        draft.upscaleMultiplier = Float($0) / 100
+                    }), settings: settings)
+                    .controllerAccessibilityTargetID("per-game.graphics.custom-resolution")
+            }
             if draft.upscaleMultiplier >= 4 {
                 PerGameNote("4x and higher can cause poor performance, heat, stutter, or instability on iPhone and iPad.",
                              warning: true)
@@ -64,12 +76,36 @@ struct GraphicsTab: View {
             PerGamePicker("Aspect Ratio", id: "per-game.graphics.aspect-ratio",
                           selection: $draft.aspectRatio, same: "",
                           global: Self.aspectNames[settings.aspectRatio] ?? "", options: Self.aspectOptions)
+            PerGamePicker("FMV Aspect Ratio", id: "per-game.graphics.fmv-aspect-ratio",
+                          selection: $draft.perGameFMVAspectRatio, same: "", global: settings.fmvAspectRatio,
+                          options: SettingsOptions.fmvAspectRatio)
+            if draft.showsCustomAspectRatio {
+                NumberOverrideRow(.customAspectRatio, id: "per-game.graphics.custom-aspect-ratio",
+                                  value: $draft.perGameCustomAspectRatio, global: settings.customAspectRatio)
+            }
             PerGamePicker("Texture Filtering", id: "per-game.graphics.texture-filtering",
                           selection: $draft.textureFiltering, global: settings.textureFiltering,
                           options: SettingsOptions.textureFiltering)
         }
     }
 
+    private var resolutionChoice: Binding<Float> {
+        Binding(
+            get: {
+                draft.showsCustomResolution ? UpscaleOptions.custom : draft.upscaleMultiplier
+            },
+            set: { choice in
+                draft.customResolutionPicked = choice == UpscaleOptions.custom
+                if choice != UpscaleOptions.custom {
+                    draft.upscaleMultiplier = choice
+                } else if draft.upscaleMultiplier == -1 {
+                    draft.upscaleMultiplier = settings.upscaleMultiplier
+                }
+            }
+        )
+    }
+
+    // Custom Ratio serves both pickers, so it shows when either of them asks for it.
     @ViewBuilder private var sharpening: some View {
         PerGamePicker("CAS Sharpening", id: "per-game.graphics.cas-sharpening",
                       selection: $draft.perGameCASMode, isOn: settings.casMode > 0)
@@ -117,6 +153,19 @@ struct GraphicsTab: View {
                           selection: $draft.perGameSkipDupFrames, isOn: settings.skipDuplicateFrames)
             PerGamePicker("Integer Scaling", id: "per-game.graphics.integer-scaling",
                           selection: $draft.perGameIntegerScaling, isOn: settings.integerScaling)
+            PerGamePicker("Display Filtering", id: "per-game.graphics.display-filtering",
+                          selection: $draft.perGameDisplayFiltering, global: settings.displayFiltering,
+                          options: SettingsOptions.displayFiltering)
+            NumberOverrideRow(.stretchY, id: "per-game.graphics.vertical-stretch",
+                              value: $draft.perGameStretchY, global: settings.stretchY)
+            NumberOverrideRow(.cropLeft, id: "per-game.graphics.crop-left",
+                              value: $draft.perGameCropLeft, global: settings.cropLeft)
+            NumberOverrideRow(.cropTop, id: "per-game.graphics.crop-top",
+                              value: $draft.perGameCropTop, global: settings.cropTop)
+            NumberOverrideRow(.cropRight, id: "per-game.graphics.crop-right",
+                              value: $draft.perGameCropRight, global: settings.cropRight)
+            NumberOverrideRow(.cropBottom, id: "per-game.graphics.crop-bottom",
+                              value: $draft.perGameCropBottom, global: settings.cropBottom)
         }
     }
 
@@ -137,6 +186,9 @@ struct GraphicsTab: View {
             PerGamePicker("Max Anisotropy", id: "per-game.graphics.max-anisotropy",
                           selection: $draft.perGameMaxAnisotropy, global: settings.maxAnisotropy,
                           options: SettingsOptions.maxAnisotropy)
+            PerGamePicker("Texture Upscaling", id: "per-game.graphics.texture-upscaling",
+                          selection: $draft.perGameTextureUpscale, global: settings.textureUpscale,
+                          options: SettingsOptions.textureUpscale)
         }
     }
 
@@ -192,11 +244,14 @@ struct GraphicsTab: View {
 
     private var hardwareFixes: some View {
         PerGameGroup("Hardware Fixes") {
-            PerGameNote("Most games should use Automatic or Default.", warning: true)
+            PerGameNote("Change these only when a game looks wrong.", warning: true)
             PerGamePicker("Accurate Alpha Test", id: "per-game.graphics.accurate-alpha-test",
                           selection: $draft.perGameAAT, isOn: settings.hwAccurateAlphaTest)
             PerGamePicker("AA1", id: "per-game.graphics.aa1", selection: $draft.perGameAA1, isOn: settings.hwAA1)
             if let note = draft.restartNote { PerGameNote(note) }
+            PerGamePicker("Auto Flush", id: "per-game.graphics.auto-flush",
+                          selection: $draft.perGameAutoFlush, global: settings.autoFlushLevel,
+                          options: SettingsOptions.autoFlush)
             PerGamePicker("Texture Inside RT", id: "per-game.graphics.texture-inside-rt",
                           selection: $draft.perGameTextureInsideRt, global: settings.textureInsideRt,
                           options: SettingsOptions.textureInsideRT)
@@ -222,6 +277,16 @@ struct GraphicsTab: View {
 }
 
 extension PerGameSettingsDraft {
+    var showsCustomResolution: Bool {
+        upscaleMultiplier != -1 && (customResolutionPicked || !UpscaleOptions.isListed(upscaleMultiplier))
+    }
+
+    var showsCustomAspectRatio: Bool {
+        let aspect = aspectRatio.isEmpty ? GraphicsTab.aspectNames[settings.aspectRatio] : aspectRatio
+        let fmv = perGameFMVAspectRatio.isEmpty ? settings.fmvAspectRatio : perGameFMVAspectRatio
+        return aspect == "Custom" || fmv == "Custom"
+    }
+
     var usesMetalFX: Bool {
         settings.isMetalFXAvailable && (perGameUpscaler == -1 ? settings.upscaler : perGameUpscaler) == 1
     }

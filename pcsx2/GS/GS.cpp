@@ -99,6 +99,13 @@ RenderAPI GSGetCurrentRenderAPI()
 	return GSCurrentRenderAPI.load(std::memory_order_relaxed);
 }
 
+#ifdef PCSX2_RECOMPILER_TESTS
+void GSSetCurrentRenderAPIForTest(RenderAPI api)
+{
+	GSCurrentRenderAPI.store(api, std::memory_order_relaxed);
+}
+#endif
+
 bool GSPresenterOffsetsFramebufferRead()
 {
 	// Resolved per renderer instance in OpenGSRenderer rather than derived from the renderer
@@ -318,7 +325,8 @@ static GSBackThreadDecision GSDecideBackThreadFor(const Pcsx2Config::GSOptions& 
 	GSBackThreadInputs in;
 	in.requested = config.BackThread;
 	in.hardware_renderer = (renderer != GSRendererType::SW && renderer != GSRendererType::Null);
-	in.vulkan = g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan;
+	in.vulkan_or_metal = g_gs_device &&
+		(g_gs_device->GetRenderAPI() == RenderAPI::Vulkan || g_gs_device->GetRenderAPI() == RenderAPI::Metal);
 	in.download_mode = config.HWDownloadMode;
 	return GSDecideBackThread(in);
 }
@@ -335,7 +343,7 @@ static void GSResolveBackThreadMode(Pcsx2Config::GSOptions& config, GSRendererTy
 		Console.WriteLn("GS: back thread %s (%s).", decision.on ? "pipelined" : "off", GSBackThreadReasonText(decision.reason));
 }
 
-// GV7-1d-ii: the front parser object of the two-object split (GSState.h).
+// The front parser object of the two-object split (GSState.h).
 // Non-null only when GS multi-threading engaged; all GIF-parse entry
 // points below route to it, while draw/present/TC stay on g_gs_renderer.
 std::unique_ptr<GSFrontState> g_gs_front;
@@ -399,37 +407,20 @@ static bool OpenGSRenderer(GSRendererType renderer, u8* basemem)
 			g_gs_device->SetGameIdentity(std::string(), 0);
 	}
 
-	// GV7-1d-ii: instantiate the front parser only when the back thread really
-	// engaged. GSResolveBackThreadMode has already turned a pipelined request into
-	// Off where it cannot pipeline (a non-Vulkan HW device, Unsynchronized
-	// downloads); the check below is what remains of the original refusal.
+	// Instantiate the front parser only when the back thread really engaged.
+	// GSResolveBackThreadMode has already turned the split off where it cannot
+	// run (an OpenGL HW device, Unsynchronized downloads).
 	if (GSConfig.BackThreadResolved && g_gs_renderer->IsBackThreadRunning())
 	{
-		// Which thread performs the readback is the wrong question here; what it reads is the
-		// right one. Unsynchronized takes GS local memory directly, with no lock and no drain,
-		// so a queued back thread leaves it arbitrarily far behind what the EE expects.
-		// Asynchronous instead takes the CPU shadow under m_async_readback_mutex, and that
-		// mutex is the synchronization point: the shadow only moves when the GS thread
-		// publishes a completed GPU download, never when a record is queued or executed. Queue
-		// depth therefore cannot change what the EE sees, and every shadow accessor already
-		// routes through m_mem_target, so a front object reaches the back's authoritative copy.
-		//
-		// The one exception is a shadow that never came up — ReadLocalMemoryUnsync then falls
-		// back to live local memory, which is exactly the Unsynchronized hazard, now against a
-		// concurrently drawing back thread. The renderer is already constructed at this point,
-		// so its shadow state is the thing to ask. (Its constructor allocates the shadow and
-		// marks it ready, so this is a guard, not a road: Unsynchronized itself never reaches
-		// here.)
-		const bool ee_thread_reads_live_memory =
-			GSConfig.HWDownloadMode == GSHardwareDownloadMode::Unsynchronized ||
-			(GSConfig.HWDownloadMode == GSHardwareDownloadMode::Asynchronous &&
-				!g_gs_renderer->IsAsyncReadbackReady());
-
-		if (ee_thread_reads_live_memory && GSConfig.UseHardwareRenderer())
+		// Unsynchronized takes GS local memory directly, with no lock and no drain, so a queued back
+		// thread leaves it arbitrarily far behind what the EE expects. Of the renderers, only Null gets
+		// here with it: GSResolveBackThreadMode turns the split off for the rest.
+		if (GSConfig.HWDownloadMode == GSHardwareDownloadMode::Unsynchronized && GSIsHardwareRenderer())
 		{
 			// Without a front object nothing produces records, so the renderer parses and draws on
 			// this thread exactly as with multi-threading off.
 			g_gs_renderer->StopBackThread();
+			GSConfig.BackThreadResolved = false;
 			Console.Warning("GS: back thread off, not pipelined (EE-thread reads of live GS memory).");
 		}
 		else
@@ -462,7 +453,7 @@ static void CloseGSRenderer()
 	}
 }
 
-// GV7-2, same hazard GSUpdateConfig documents: the back thread executes draws
+// Same hazard GSUpdateConfig documents: the back thread executes draws
 // against g_gs_device, so mutating that device from the MTGS thread — swapchain
 // resize, window recreate, vsync change — races it. Drain first. The front only
 // parses on this thread, so one drain up front quiesces the back thread for the
@@ -497,7 +488,7 @@ bool GSreopen(bool recreate_device, bool recreate_renderer, GSRendererType new_r
 	// reports DeviceLost off m_last_submit_failed, i.e. the driver has ALREADY
 	// declared the loss, and post-loss calls return VK_ERROR_DEVICE_LOST rather
 	// than blocking. Nor is there a backlog to chew through — SubmitVsync drains
-	// before ExecVsyncRecord and present never queues, so the queue is empty on
+	// before VSync and present never queues, so the queue is empty on
 	// entry and the Flush above is the only producer.
 	DrainBackQueueBeforeDeviceMutation();
 
@@ -707,11 +698,6 @@ void GSreset(bool hardware_reset)
 		ResetFieldShow();
 }
 
-void GSgifSoftReset(u32 mask)
-{
-	GSParseTarget()->SoftReset(mask);
-}
-
 void GSwriteCSR(u32 csr)
 {
 	GSParseTarget()->WriteCSR(csr);
@@ -724,6 +710,11 @@ void GSInitAndReadFIFO(u8* mem, u32 size)
 	GSParseTarget()->ReadFIFO(mem, size);
 }
 
+void GSLateRead(u32 number, u32 number_here, u32 field, bool wait)
+{
+	GSParseTarget()->LateRead(number, number_here, field, wait);
+}
+
 void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG)
 {
 	GSParseTarget()->ReadLocalMemoryUnsync(mem, qwc, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG});
@@ -731,17 +722,18 @@ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 T
 
 #ifdef PCSX2_RECOMPILER_TESTS
 // Test runners (pcsx2-eerunner): with PCSX2_GS_STREAM_OUT=<file> set, writes one line per vsync,
-// "frame hash1 hash2 hash3 bytes": a hash of the quadwords handed to the GS since the last vsync,
-// one per transfer entry point. The entry points are fed whole quadwords, so the hash does not
-// depend on how the MTGS ring splits a transfer. Matching lines from two runs mean the GS got the
-// same bytes in the same order, which checks anything upstream (VU1 and XGKICK, VIF, DMA).
+// "frame hash start start bytes": a hash of the quadwords handed to the GS since the last vsync, the
+// hash's start value twice (the scripts that check these files expect five columns), and the bytes
+// hashed. Matching lines from two runs mean the GS got the same bytes in the same order, which checks
+// anything upstream (VU1 and XGKICK, VIF, DMA).
 namespace
 {
 	struct GSStreamHash
 	{
 		std::once_flag once;
 		std::FILE* file = nullptr;
-		u64 h[3] = {0xcbf29ce484222325ull, 0xcbf29ce484222325ull, 0xcbf29ce484222325ull};
+		static constexpr u64 START = 0xcbf29ce484222325ull;
+		u64 h = START;
 		u64 bytes = 0;
 		u64 frame = 0;
 
@@ -752,58 +744,41 @@ namespace
 					file = std::fopen(path, "w");
 			});
 		}
-		void Feed(int which, const void* mem, u32 qwc)
+		void Feed(const void* mem, u32 qwc)
 		{
 			const u64* p = static_cast<const u64*>(mem);
-			u64 x = h[which];
+			u64 x = h;
 			for (u32 i = 0; i < qwc * 2; i++)
 				x = (x ^ p[i]) * 0x100000001b3ull;
-			h[which] = x;
+			h = x;
 			bytes += static_cast<u64>(qwc) * 16;
 		}
 		void Vsync()
 		{
 			std::fprintf(file, "%llu %016llx %016llx %016llx %llu\n", static_cast<unsigned long long>(frame++),
-				static_cast<unsigned long long>(h[0]), static_cast<unsigned long long>(h[1]),
-				static_cast<unsigned long long>(h[2]), static_cast<unsigned long long>(bytes));
+				static_cast<unsigned long long>(h), static_cast<unsigned long long>(START),
+				static_cast<unsigned long long>(START), static_cast<unsigned long long>(bytes));
 			std::fflush(file);
-			h[0] = h[1] = h[2] = 0xcbf29ce484222325ull;
+			h = START;
 			bytes = 0;
 		}
 	};
 	GSStreamHash s_gs_stream_hash;
 } // namespace
-#define GS_STREAM_FEED(which, mem, qwc) 	do 	{ 		s_gs_stream_hash.Init(); 		if (s_gs_stream_hash.file) 			s_gs_stream_hash.Feed(which, mem, qwc); 	} while (0)
+#define GS_STREAM_FEED(mem, qwc) 	do 	{ 		s_gs_stream_hash.Init(); 		if (s_gs_stream_hash.file) 			s_gs_stream_hash.Feed(mem, qwc); 	} while (0)
 #else
-#define GS_STREAM_FEED(which, mem, qwc) 	do 	{ 	} while (0)
+#define GS_STREAM_FEED(mem, qwc) 	do 	{ 	} while (0)
 #endif
 
 void GSgifTransfer(const u8* mem, u32 size)
 {
-	GS_STREAM_FEED(0, mem, size);
+	GS_STREAM_FEED(mem, size);
 	GSParseTarget()->Transfer<3>(mem, size);
 }
 
-void GSgifTransfer1(u8* mem, u32 addr)
-{
-	GSParseTarget()->Transfer<0>(const_cast<u8*>(mem) + addr, (0x4000 - addr) / 16);
-}
-
-void GSgifTransfer2(u8* mem, u32 size)
-{
-	GS_STREAM_FEED(1, mem, size);
-	GSParseTarget()->Transfer<1>(const_cast<u8*>(mem), size);
-}
-
-void GSgifTransfer3(u8* mem, u32 size)
-{
-	GS_STREAM_FEED(2, mem, size);
-	GSParseTarget()->Transfer<2>(const_cast<u8*>(mem), size);
-}
-
-// Manual frameskip target (Android). Set from the UI thread via the JNI
-// setFrameSkip, read on the GS thread in GSRenderer::VSync. Relaxed atomic — a
-// stale read at most mis-skips a single frame, which is harmless.
+// Manual frameskip target. Set by the Android and iOS apps from their own threads,
+// read on the GS thread in GSRenderer::ShowField. Relaxed atomic — a stale read
+// at most mis-skips a single frame, which is harmless.
 static std::atomic<u32> s_manual_frameskip{0};
 void GSSetManualFrameSkip(u32 frames)
 {
@@ -820,10 +795,7 @@ static std::atomic<u32> s_max_present_fps{0};
 static std::atomic<u32> s_max_present_milli_fps{0};
 static std::atomic<u64> s_max_present_interval{0};
 static std::atomic<bool> s_present_cap_render_skip{false};
-// Fast-forward (Turbo) bypasses the present cap so the speed-up is visible. Set
-// from the limiter-mode JNI (Turbo → true, anything else → false) and read on
-// the GS thread in GSRenderer::VSync. Unlimited (frame-limit-off steady state)
-// deliberately does NOT set this — there the present cap is still wanted.
+// Frontends can suspend a custom display cap independently of the emulation clock.
 static std::atomic<bool> s_present_cap_suspended{false};
 void GSSetMaxPresentFps(u32 fps, u64 present_interval, u32 milli_fps)
 {
@@ -875,8 +847,11 @@ u32 GSGetVideoDecodeCount()
 static GSFieldShow s_field_show;
 // The draw in the vertex buffer is from before the last vsync packet: it is not the first of the field.
 static bool s_draw_is_older = false;
-// It was told to s_field_show already, without a flush.
+// It was noted already since that packet, without a flush.
 static bool s_draw_is_noted = false;
+
+// The last vsync packet said that the game wrote a display register in its field.
+static bool s_field_registers_written = false;
 
 // The display registers and CSR of the last vsync packet, and of the one before it.
 static constexpr size_t DISPLAY_REGISTERS_SIZE = offsetof(GSPrivRegSet, _pad11);
@@ -933,6 +908,8 @@ static GSFieldShow::Pages GetShownPages(const GSState::GSPCRTCRegs::PCRTCDisplay
 
 // The rectangles of the last vsync packet. A merge takes the offsets into the frame buffer out of the renderer's.
 static GSState::GSPCRTCRegs s_displays;
+// The rectangles before a provisional packet set them: its vblank end sets them again from there.
+static GSState::GSPCRTCRegs s_displays_before;
 
 // Merges and presents the field.
 static void ShowField()
@@ -951,12 +928,15 @@ static void ShowField()
 void GSNoteDraw(const GIFRegFRAME& FRAME, const GSVector4i& r, bool textured, u32 display_psm)
 {
 	const bool again = std::exchange(s_draw_is_noted, false);
+	const bool older = std::exchange(s_draw_is_older, false);
 	// Some games draw a point or two at the start of each frame, wherever the frame buffer points.
-	if (std::exchange(s_draw_is_older, false) || (r.width() <= 8 && r.height() <= 8))
+	if ((older && !again) || (r.width() <= 8 && r.height() <= 8))
 		return;
 
 	const GSFieldShow::Pages pages = GetPages(FRAME.Block(), FRAME.FBW, FRAME.PSM, r);
-	if (s_field_show.OnDraw(pages, GSFieldShow::WritesShownColour(FRAME.FBMSK, FRAME.PSM, display_psm), textured, again))
+	// A draw from before the packet is never one over what the field shows, not even when the vblank end shows the buffer it
+	// goes to. Still there at a second look, it only tells that a packet ended with no copy.
+	if (!older && s_field_show.OnDrawOf(pages, FRAME.FBMSK, FRAME.PSM, display_psm, textured, again))
 		ShowField();
 	else if (s_field_show.IsWaiting() && !s_field_show.IsShown(pages))
 		MTGS::FinishVsync(); // no copy, or not yet
@@ -964,6 +944,10 @@ void GSNoteDraw(const GIFRegFRAME& FRAME, const GSVector4i& r, bool textured, u3
 
 void GSNoteTransfer(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r)
 {
+	// The 8H, 4HL and 4HH formats store only into the alpha of 32-bit pixels, which is not shown.
+	if ((GSLocalMemory::m_psm[BITBLTBUF.DPSM].fmsk & 0x00FFFFFF) == 0)
+		return;
+
 	s_field_show.OnTransfer(GetPages(BITBLTBUF.DBP, BITBLTBUF.DBW, BITBLTBUF.DPSM, r));
 }
 
@@ -971,8 +955,10 @@ void GSNoteTransfer(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r)
 static void NoteUnflushedDraw()
 {
 	GSState* const front = GSParseTarget();
+	const bool older = s_draw_is_older;
 	front->NotePendingDraw();
 	s_draw_is_noted = front->HasPendingDraw();
+	s_draw_is_older = older && s_draw_is_noted;
 }
 
 void GSFinishField()
@@ -996,6 +982,8 @@ void GSLateSwap()
 
 void GSPacketEnd()
 {
+	if (s_field_show.IsProvisional())
+		MTGS::PollVblankEnd();
 	if (!s_field_show.IsWaiting())
 		return;
 
@@ -1010,6 +998,8 @@ void GSPacketEnd()
 
 void GSRingDrained()
 {
+	if (s_field_show.IsProvisional())
+		MTGS::PollVblankEnd();
 	if (!s_field_show.IsWaiting())
 		return;
 
@@ -1017,15 +1007,9 @@ void GSRingDrained()
 	MTGS::FinishVsync();
 }
 
-bool GSvsync(u32 field, bool registers_written, bool may_wait)
+// The display rectangles of the registers in m_regs, for the draws that follow and for the field's show.
+static void SetDisplays(GSState* front)
 {
-#ifdef PCSX2_RECOMPILER_TESTS
-	s_gs_stream_hash.Init();
-	if (s_gs_stream_hash.file)
-		s_gs_stream_hash.Vsync();
-#endif
-	// Update this here because we need to check if the pending draw affects the current frame, so our regs need to be updated.
-	GSState* const front = GSParseTarget();
 	front->PCRTCDisplays.SetVideoMode(front->GetVideoMode());
 	front->PCRTCDisplays.EnableDisplays(front->m_regs->PMODE, front->m_regs->SMODE2, front->isReallyInterlaced());
 	front->PCRTCDisplays.SetRects(0, front->m_regs->DISP[0].DISPLAY, front->m_regs->DISP[0].DISPFB);
@@ -1038,29 +1022,93 @@ bool GSvsync(u32 field, bool registers_written, bool may_wait)
 	// see the fresh display state, mid-frame draws saw the previous frame's.
 	front->SubmitPcrtcSync();
 	s_displays = front->PCRTCDisplays;
+}
 
-	// Do not move the flush into the VSync() method. It's here because EE transfers
-	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
-	front->Flush(GSState::VSYNC);
-
-	GSFieldShow::Pages shown[2] = {};
+static u32 GetShownPages(const GSState* front, GSFieldShow::Pages* shown)
+{
 	u32 count = 0;
 	for (const auto& display : front->PCRTCDisplays.PCRTCDisplays)
 	{
 		if (display.enabled)
 			shown[count++] = GetShownPages(display);
 	}
+	return count;
+}
+
+static u32 GetDisplayPSM(const GSState* front)
+{
+	const auto& displays = front->PCRTCDisplays.PCRTCDisplays;
+	return displays[displays[0].enabled ? 0 : 1].PSM;
+}
+
+bool GSvsync(u32 field, bool registers_written, bool may_wait, bool provisional)
+{
+#ifdef PCSX2_RECOMPILER_TESTS
+	s_gs_stream_hash.Init();
+	if (s_gs_stream_hash.file)
+		s_gs_stream_hash.Vsync();
+#endif
+	// Update this here because we need to check if the pending draw affects the current frame, so our regs need to be updated.
+	GSState* const front = GSParseTarget();
+	s_displays_before = front->PCRTCDisplays;
+	SetDisplays(front);
+
+	// Do not move the flush into the VSync() method. It's here because EE transfers
+	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
+	front->Flush(GSState::VSYNC);
+
+	GSFieldShow::Pages shown[2] = {};
+	const u32 count = GetShownPages(front, shown);
 	const bool registers_changed = std::memcmp(&s_registers, front->m_regs, DISPLAY_REGISTERS_SIZE) != 0;
 	// A dump holds the registers of the field that ends.
 	SetRegisters(s_registers_before, GSDumpReplayer::IsReplayingDump() ? *front->m_regs : s_registers);
 	SetRegisters(s_registers, *front->m_regs);
 
-	const bool show_now = s_field_show.OnPacket(field, shown, count, registers_changed, may_wait);
+	s_field_registers_written = registers_written;
+	const bool show_now = s_field_show.OnPacket(field, shown, count, registers_changed, may_wait, provisional);
 	g_gs_renderer->SubmitVsync(field, registers_written, show_now ? std::optional(s_field_show.Take()) : std::nullopt);
 	if (g_gs_front)
 		g_gs_front->MirrorPostVsyncState();
 	s_draw_is_older = front->HasPendingDraw();
-	return show_now;
+	s_draw_is_noted = false;
+	// A provisional field holds the EE back no longer than it would have, shown here: its vblank end comes before the
+	// next packet.
+	return show_now || (provisional && !s_field_show.WaitsForCopy());
+}
+
+void GSVblankEnd(bool registers_written)
+{
+	if (!s_field_show.IsProvisional())
+		return;
+
+	// Written after the packet: the field counts as one with register writes, once.
+	if (registers_written && !std::exchange(s_field_registers_written, true))
+		PerformanceMetrics::AddRegisterWrite();
+
+	GSState* const front = GSParseTarget();
+	bool registers_changed = std::memcmp(&s_registers_before, &s_registers, DISPLAY_REGISTERS_SIZE) != 0;
+	const bool amended = std::memcmp(&s_registers, front->m_regs, DISPLAY_REGISTERS_SIZE) != 0;
+	if (amended)
+	{
+		// Written in the vblank after the packet: the rectangles are worked out again from those before it, which
+		// keep the offsets of the field before.
+		front->PCRTCDisplays = s_displays_before;
+		SetDisplays(front);
+		registers_changed = std::memcmp(&s_registers_before, front->m_regs, DISPLAY_REGISTERS_SIZE) != 0;
+		SetRegisters(s_registers, *front->m_regs);
+	}
+	s_registers.CSR = front->m_regs->CSR;
+	const u32 field = (front->m_regs->CSR.U32[0] & 0x2000) ? 0 : 1;
+
+	GSFieldShow::Pages shown[2] = {};
+	const u32 count = GetShownPages(front, shown);
+	NoteUnflushedDraw();
+	if (s_field_show.OnRegisters(field, shown, count, registers_changed, amended, GetDisplayPSM(front)))
+	{
+		front->Flush(GSState::VSYNC);
+		if (s_field_show.IsDue())
+			ShowField();
+	}
 }
 
 int GSfreeze(FreezeAction mode, freezeData* data)
@@ -1087,15 +1135,15 @@ int GSfreeze(FreezeAction mode, freezeData* data)
 	}
 }
 
-bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames)
+bool GSQueueSnapshot(const std::string& path, u32 gsdump_frames, bool quiet)
 {
-	return g_gs_renderer && g_gs_renderer->QueueSnapshot(path, gsdump_frames);
+	return g_gs_renderer && g_gs_renderer->QueueSnapshot(path, gsdump_frames, quiet);
 }
 
-void GSStopGSDump()
+void GSStopGSDump(bool close_now)
 {
 	if (g_gs_renderer)
-		g_gs_renderer->StopGSDump();
+		g_gs_renderer->StopGSDump(close_now);
 }
 
 bool GSIsDumpRecording()
@@ -1123,6 +1171,22 @@ void GSPresentCurrentFrame()
 	DrainBackQueueBeforeDeviceMutation();
 
 	g_gs_renderer->PresentCurrentFrame();
+}
+
+bool GSIsPresentHeld()
+{
+	return g_gs_device && g_gs_device->IsPresentHeld();
+}
+
+void GSPresentHeld(bool at_once)
+{
+	// The device is the back thread's while that has draws, and its draws look too.
+	if (at_once)
+		g_gs_renderer->DrainBackQueue();
+	else if (!g_gs_renderer->IsBackQueueDrained())
+		return Threading::Sleep(1);
+
+	g_gs_device->PresentHeld(at_once ? GSDevice::FOREVER : 1'000'000);
 }
 
 void GSThrottlePresentation()
@@ -1431,6 +1495,15 @@ void GSgetTitleStats(std::string& info)
 
 void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config)
 {
+	// A display copy or buffered draw may still belong to the old scale. Submit it
+	// before draining the back thread and changing the renderer's coordinate system.
+	if (g_gs_renderer && new_config.UpscaleMultiplier != GSConfig.UpscaleMultiplier)
+	{
+		DevCon.WriteLn("GS: Resolution scale %.2fx -> %.2fx", GSConfig.UpscaleMultiplier, new_config.UpscaleMultiplier);
+		GSFinishField();
+		GSParseTarget()->Flush(GSState::GSREOPEN);
+	}
+
 	// Everything below mutates state the back thread may be reading mid-draw: GSConfig (read on
 	// every draw; its strings are moved out just below), settings, ImGui font textures, texture
 	// cache purges. The front only parses on this (MTGS) thread, so one drain up front quiesces
@@ -1543,10 +1616,6 @@ void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config)
 		g_gs_device->PurgePool();
 	}
 
-	// clear out the sampler cache when AF options change, since the anisotropy gets baked into them
-	if (GSConfig.MaxAnisotropy != old_config.MaxAnisotropy)
-		g_gs_device->ClearSamplerCache();
-
 	// texture dumping/replacement options
 	if (GSIsHardwareRenderer())
 		GSTextureReplacements::UpdateConfig(old_config);
@@ -1625,7 +1694,7 @@ void* GSAllocateWrappedMemory(size_t size, size_t repeat)
 {
 	// No static handle: the mapped views keep the section alive, so the handle
 	// closes before returning and multiple wrapped allocations can coexist
-	// (the GV7 two-object split runs two GSStates, each with a wrapped vm).
+	// (the two-object split runs two GSStates, each with a wrapped vm).
 	const HANDLE fh = CreateFileMapping(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr);
 	if (fh == NULL)
 	{
@@ -1693,7 +1762,7 @@ void* GSAllocateWrappedMemory(size_t size, size_t repeat)
 {
 	// No static fd: the mappings keep the shm object alive, so the descriptor
 	// closes before returning and multiple wrapped allocations can coexist
-	// (the GV7 two-object split runs two GSStates, each with a wrapped vm).
+	// (the two-object split runs two GSStates, each with a wrapped vm).
 	// Creation routes through HostSys::CreateSharedMemory so iOS gets the
 	// file-backed fallback (the bare shm_open the prior implementation used
 	// is rejected by the iOS sandbox); the helper unlinks the name (or uses
@@ -2096,13 +2165,7 @@ BEGIN_HOTKEY_LIST(g_gs_hotkeys){"Screenshot", TRANSLATE_NOOP("Hotkeys", "Graphic
 				{
 					Host::AddKeyedOSDMessage("ReloadTextureReplacements",
 						TRANSLATE_STR("Hotkeys", "Reloading texture replacements..."), Host::OSD_INFO_DURATION);
-					MTGS::RunOnGSThread([]() {
-						if (!g_gs_renderer)
-							return;
-
-						GSTextureReplacements::ReloadReplacementMap();
-						g_gs_renderer->PurgeTextureCache(true, false, true);
-					});
+					MTGS::RunOnGSThread(&GSTextureReplacements::ReloadPack);
 				}
 			}
 		}},

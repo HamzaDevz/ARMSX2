@@ -20,20 +20,26 @@
 
 #include "AutoTune/AutoTuneApplier.h"
 #include "Config.h"
+#include "DEV9/InternalServers/DHCP_Server.h"
+#include "DEV9/PacketReader/IP/UDP/DHCP/DHCP_Packet.h"
 #include "Counters.h"
 #include "EECycleRate.h"
 #include "EECycleRateSampler.h"
+#include "FastForwardResolution.h"
 #include "Common.h"
 #include "GS.h"
 #include "GSPace.h"
 #include "Gif.h"
 #include "Gif_Unit.h"
 #include "Host.h"
+#include "Input/InputManager.h"
+#include "LayeredSettingsInterface.h"
 #include "Memory.h"
 #include "Vif_Dma.h"
 #include "R5900.h"
 #include "R3000A.h"
 #include "SaveState.h"
+#include "SPU2/spu2.h"
 #include "ps2/HwInternal.h"
 #include "VUmicro.h"
 #include "GameDatabase.h"
@@ -355,6 +361,276 @@ TEST(SettingsPrecedenceApply, GlobalSettingsCannotTurnOnDynamicPacing)
 }
 
 #if defined(__linux__) && GTEST_HAS_DEATH_TEST && defined(PCSX2_RECOMPILER_TESTS)
+static int CheckTurboHold()
+{
+	VMManager::Internal::SetStateForTests(VMState::Running);
+	EmuConfig.EmulationSpeed.NominalScalar = EmuConfig.EmulationSpeed.TurboScalar = 1.0f;
+	VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
+	for (const HotkeyInfo* key : InputManager::GetHotkeyList())
+	{
+		if (std::string_view(key->name) != "HoldTurbo")
+			continue;
+		key->handler(1);
+		if (VMManager::GetLimiterMode() != LimiterModeType::Turbo)
+			return 1;
+		key->handler(-1); // A longer chord took over.
+		if (VMManager::GetLimiterMode() != LimiterModeType::Nominal)
+			return 2;
+		key->handler(1);
+		VMManager::SetLimiterMode(LimiterModeType::Turbo);
+		key->handler(0);
+		if (VMManager::GetLimiterMode() != LimiterModeType::Turbo)
+			return 3;
+		VMManager::Internal::SetLimiterForTests(LimiterModeType::Unlimited, 0.0f);
+		key->handler(1);
+		key->handler(0);
+		return VMManager::GetLimiterMode() == LimiterModeType::Unlimited ? 0 : 4;
+	}
+	return 5;
+}
+
+TEST(SettingsPrecedenceApply, TurboHoldHonorsCancellationAndNewerChoices)
+{
+	EXPECT_EXIT(std::_Exit(CheckTurboHold()), ::testing::ExitedWithCode(0), "");
+}
+
+static int CheckTurboBindings()
+{
+	MemorySettingsInterface base;
+	LayeredSettingsInterface settings;
+	settings.SetLayer(LayeredSettingsInterface::LAYER_BASE, &base);
+	base.SetStringList("Hotkeys", "HoldTurbo", {"Pointer-0/Button3", "Pointer-0/Button4"});
+	const auto reload = [&]() { InputManager::ReloadBindings(settings, settings, settings, false, false); };
+	const auto press = [](u32 button, bool down) {
+		InputManager::InvokeEvents(InputManager::MakePointerButtonKey(0, button), down ? 1.0f : 0.0f);
+	};
+	VMManager::Internal::SetStateForTests(VMState::Running);
+	VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
+	reload();
+	press(3, true);
+	press(4, true);
+	press(3, false);
+	if (VMManager::GetLimiterMode() != LimiterModeType::Turbo)
+		return 1;
+	reload();
+	press(4, false);
+	if (VMManager::GetLimiterMode() != LimiterModeType::Nominal)
+		return 2;
+	// Focus was lost before the first button's release arrived.
+	press(3, true);
+	VMManager::Internal::CancelTurboHold();
+	press(4, true);
+	if (VMManager::GetLimiterMode() != LimiterModeType::Turbo)
+		return 3;
+	press(4, false);
+	if (VMManager::GetLimiterMode() != LimiterModeType::Nominal)
+		return 4;
+	press(3, false);
+	press(3, true);
+	base.DeleteValue("Hotkeys", "HoldTurbo");
+	reload();
+	return VMManager::GetLimiterMode() == LimiterModeType::Nominal ? 0 : 5;
+}
+
+TEST(SettingsPrecedenceApply, TurboHoldTracksOverlappingBindingsAndRemaps)
+{
+	EXPECT_EXIT(std::_Exit(CheckTurboBindings()), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(SettingsPrecedenceApply, ReapplyingTurboPicksUpANewCeiling)
+{
+	EXPECT_EXIT({
+		VMManager::Internal::SetLimiterForTests(LimiterModeType::Turbo, 2.0f);
+		EmuConfig.EmulationSpeed.TurboScalar = 3.0f;
+		VMManager::SetLimiterMode(LimiterModeType::Turbo);
+		std::_Exit(VMManager::GetTargetSpeed() == 3.0f ? 0 : 1);
+	}, ::testing::ExitedWithCode(0), "");
+}
+
+static int CheckFastForwardGraphics()
+{
+	VMManager::Internal::SetStateForTests(VMState::Initializing);
+	auto& gs = EmuConfig.GS;
+	gs.FastForwardResolution = FastForwardResolutionMode::Native;
+	gs.VsyncEnable = gs.DisableMailboxPresentation = true;
+	gs.LsfgEnabled = gs.UserHacks_AlignSpriteX = true;
+	gs.UpscaleMultiplier = 3.0f;
+	const auto matches = [&](bool fast) {
+		const auto options = VMManager::GetEffectiveGSOptions();
+		return options.UpscaleMultiplier == (fast ? 1.0f : gs.UpscaleMultiplier) &&
+			options.LsfgEnabled == !fast && options.UserHacks_AlignSpriteX &&
+			VMManager::GetEffectiveVSyncMode() == (fast ? GSVSyncMode::Disabled : GSVSyncMode::FIFO);
+	};
+	VMManager::Internal::SetLimiterForTests(LimiterModeType::Unlimited, 0.0f); // Runner
+	if (!matches(false))
+		return 1;
+	VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 0.0f, true); // Fast boot
+	if (!matches(false))
+		return 2;
+	VMManager::Internal::SetLimiterForTests(LimiterModeType::Unlimited, 0.0f, true);
+	if (!matches(true) || !VMManager::ShouldAllowPresentThrottle() || gs.UpscaleMultiplier != 3.0f)
+		return 3;
+	VMManager::Internal::SetStateForTests(VMState::Running);
+	gs.UpscaleMultiplier = 1.5f;
+	EmuConfig.EmulationSpeed.NominalScalar = EmuConfig.EmulationSpeed.TurboScalar = 2.0f;
+	VMManager::SetLimiterMode(LimiterModeType::Turbo);
+	if (!matches(true) || VMManager::GetTargetSpeed() != 2.0f)
+		return 4;
+	VMManager::SetLimiterMode(LimiterModeType::Nominal);
+	if (!matches(false) || VMManager::GetTargetSpeed() != 2.0f)
+		return 5;
+	gs.UpscaleMultiplier = 0.5f;
+	VMManager::SetLimiterMode(LimiterModeType::Turbo);
+	if (!matches(true))
+		return 6;
+	EmuConfig.EmulationSpeed.TurboScalar = 1.0f;
+	VMManager::UpdateTargetSpeed();
+	return matches(false) && gs.UpscaleMultiplier == 0.5f ? 0 : 7;
+}
+
+TEST(SettingsPrecedenceApply, FastForwardUsesTemporaryGraphicsOnlyForExplicitFastModes)
+{
+	EXPECT_EXIT(std::_Exit(CheckFastForwardGraphics()), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(SettingsPrecedenceApply, FastForwardCanKeepResolutionWithoutRestoringDisplayPacing)
+{
+	EXPECT_EXIT({
+		VMManager::Internal::SetStateForTests(VMState::Running);
+		auto& gs = EmuConfig.GS;
+		gs.UpscaleMultiplier = 2.5f;
+		gs.LsfgEnabled = gs.VsyncEnable = true;
+		EmuConfig.EmulationSpeed.TurboScalar = 2.0f;
+		VMManager::Internal::SetLimiterForTests(LimiterModeType::Turbo, 2.0f, true);
+
+		MemorySettingsInterface file;
+		SettingsLoadWrapper load(file);
+		file.SetIntValue("EmuCore/GS", "FastForwardResolution", 1);
+		const auto before = gs;
+		gs.LoadSave(load);
+		const auto kept_scale = [] {
+			const auto options = VMManager::GetEffectiveGSOptions();
+			return options.UpscaleMultiplier == 2.5f && !options.LsfgEnabled &&
+				VMManager::GetEffectiveVSyncMode() == GSVSyncMode::Disabled;
+		};
+		if (gs == before || !kept_scale())
+			std::_Exit(1);
+		VMManager::SetLimiterMode(LimiterModeType::Unlimited);
+		if (!kept_scale())
+			std::_Exit(2);
+		file.SetIntValue("EmuCore/GS", "FastForwardResolution", 2);
+		gs.LoadSave(load);
+		if (VMManager::GetEffectiveGSOptions().UpscaleMultiplier != 1.0f)
+			std::_Exit(3);
+		file.SetIntValue("EmuCore/GS", "FastForwardResolution", 0);
+		gs.LoadSave(load);
+		if (!kept_scale() || gs.FastForwardResolution != FastForwardResolutionMode::Auto)
+			std::_Exit(5);
+		VMManager::SetLimiterMode(LimiterModeType::Nominal);
+		const auto options = VMManager::GetEffectiveGSOptions();
+		std::_Exit(options.UpscaleMultiplier == 2.5f && options.LsfgEnabled ? 0 : 4);
+	}, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(FastForwardResolution, MissingOrUnknownSettingUsesAuto)
+{
+	MemorySettingsInterface file;
+	SettingsLoadWrapper load(file);
+	Pcsx2Config::GSOptions gs;
+	gs.LoadSave(load);
+	EXPECT_EQ(gs.FastForwardResolution, FastForwardResolutionMode::Auto);
+	file.SetIntValue("EmuCore/GS", "FastForwardResolution", 7);
+	gs.LoadSave(load);
+	EXPECT_EQ(gs.FastForwardResolution, FastForwardResolutionMode::Auto);
+}
+
+TEST(FastForwardResolution, IgnoresShortPressesStallsAndTheTurboCap)
+{
+	EXPECT_DOUBLE_EQ(FastForwardResolution::Goal(1.2, 0), 1.8);
+	for (double rate : {50.0, 59.94})
+	{
+		const double field = 1.0 / rate;
+		FastForwardResolution resolution;
+		for (int i = 0; i < 4; i++)
+			resolution.OnField(field * 2, field, 1.5);
+		EXPECT_FALSE(resolution.Native());
+		resolution = {};
+		for (int i = 0; i < 1200; i++)
+			resolution.OnField(i == 12 ? 0.3 : field / 1.5, field, 1.5);
+		EXPECT_FALSE(resolution.Native());
+		resolution = {};
+		for (int i = 0; i < 1200; i++)
+			resolution.OnField(field / 1.249, field, FastForwardResolution::Goal(1.0, 1.25));
+		EXPECT_FALSE(resolution.Native());
+	}
+}
+
+TEST(FastForwardResolution, MeasuresAfterAFastSceneAndVerifiesTheGainOnce)
+{
+	for (const double speed : {1.01, 1.35, 2.0})
+	{
+		FastForwardResolution resolution;
+		const double field = 1.0 / 60;
+		for (int i = 0; i < 600; i++)
+			resolution.OnField(field / 3, field, 1.5);
+		EXPECT_FALSE(resolution.Native());
+		for (int i = 0; i < 30; i++)
+			resolution.OnField(field, field, 1.5);
+		ASSERT_TRUE(resolution.Native());
+		for (int i = 0; i < 120; i++)
+			resolution.OnField(field / speed, field, 1.5);
+		EXPECT_EQ(resolution.Native(), speed > 1.1);
+		EXPECT_FALSE(resolution.Sampling());
+	}
+}
+
+TEST(FastForwardResolution, SmallShortfallsGetMoreTime)
+{
+	FastForwardResolution resolution;
+	const double field = 1.0 / 50;
+	for (int i = 0; i < 140; i++)
+		resolution.OnField(field / 1.41, field, 1.5);
+	EXPECT_FALSE(resolution.Native());
+	EXPECT_TRUE(resolution.Sampling());
+	for (int i = 0; i < 20; i++)
+		resolution.OnField(field / 1.41, field, 1.5);
+	EXPECT_TRUE(resolution.Native());
+}
+
+TEST(FastForwardResolution, ASlowStartCanRecoverAtTheOriginalScale)
+{
+	FastForwardResolution resolution;
+	const double field = 1.0 / 60;
+	for (int i = 0; i < 126; i++)
+		resolution.OnField(field / 1.4, field, 1.5);
+	ASSERT_FALSE(resolution.Native());
+	for (int i = 0; i < 300; i++)
+		resolution.OnField(field / 1.6, field, 1.5);
+	EXPECT_FALSE(resolution.Native());
+	EXPECT_TRUE(resolution.Sampling());
+}
+
+TEST(SettingsPrecedenceApply, TurboSpeedEditsPreserveNormalVolume)
+{
+	EXPECT_EXIT({
+		VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
+		EmuConfig.SPU2.Backend = AudioBackend::Null;
+		EmuConfig.SPU2.StandardVolume = 75;
+		EmuConfig.SPU2.FastForwardVolume = 20;
+		EmuConfig.EmulationSpeed.TurboScalar = 2.0f;
+		// Create just the output stream, without booting the sound processor.
+		Pcsx2Config old_config = EmuConfig;
+		old_config.SPU2.DriverName = "old";
+		SPU2::CheckForConfigChanges(old_config);
+		VMManager::SetLimiterMode(LimiterModeType::Turbo);
+		if (SPU2::GetOutputVolume() != 20)
+			std::_Exit(1);
+		VMManager::SetLimiterMode(LimiterModeType::Unlimited);
+		VMManager::SetLimiterMode(LimiterModeType::Nominal);
+		std::_Exit(SPU2::GetOutputVolume() == 75 ? 0 : 2);
+	}, ::testing::ExitedWithCode(0), "");
+}
+
 // These tests replace the VM's settings layer and processor state in a child process.
 static int CheckPacingGovernor(bool saved)
 {
@@ -932,7 +1208,7 @@ TEST(SettingsPrecedenceApply, DynamicPacingReadsTheNewGameOnBoot)
 static int CheckReplacedSchedule(bool loaded)
 {
 	VMManager::Internal::SetLimiterForTests(LimiterModeType::Nominal, 1.0f);
-	VMManager::Internal::SetStateForTests(loaded ? VMState::Paused : VMState::Resetting);
+	VMManager::Internal::SetStateForTests(loaded ? VMState::Paused : VMState::Running);
 	EmuConfig.Speedhacks.DynamicPacing = true;
 	GSPace::OnBoot();
 	GSPace::SeedHoldsForTest();
@@ -1126,6 +1402,231 @@ TEST(SettingsPrecedenceApply, AClaimedGraphicsFixKeepsThePlayersValue)
 	EXPECT_EQ(gs.UserHacks_TextureInsideRt, GSTextureInRtMode::InsideTargets) << "unclaimed, so it still applies";
 }
 
+namespace
+{
+Pcsx2Config::GSOptions LoadIndividualHardwareFixes(
+	MemorySettingsInterface& base, MemorySettingsInterface& game, const GameDatabaseSchema::GameEntry& entry)
+{
+	LayeredSettingsInterface layers;
+	layers.SetLayer(LayeredSettingsInterface::LAYER_BASE, &base);
+	layers.SetLayer(LayeredSettingsInterface::LAYER_GAME, &game);
+	const PerGameOverrides overrides = ComputePerGameOverrides(game);
+	Pcsx2Config config;
+	SettingsLoadWrapper load(layers);
+	config.LoadSaveCore(load);
+	ApplyGSHardwareClaims(config.GS, layers, overrides);
+	config.GS.MaskUserHacks(true, layers.GetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", false));
+	config.GS.MaskUpscalingHacks();
+	entry.applyGSHardwareFixes(config.GS, overrides, GameDatabaseSchema::ApplyMode::Hypothetical);
+	config.GS.MaskUpscalingHacks();
+	return config.GS;
+}
+} // namespace
+
+TEST(SettingsPrecedenceApply, AndroidHardwareOverrideKeepsAllOtherDatabaseFixes)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", true);
+	base.SetBoolValue("EmuCore/GS", "UserHacks", false);
+	base.SetFloatValue("EmuCore/GS", "upscale_multiplier", 2.0f);
+	base.SetIntValue("EmuCore/GS", "UserHacks_AutoFlushLevel", 1);
+	game.SetIntValue("EmuCore/GS", "UserHacks_AutoFlushLevel", 0);
+	GameDatabaseSchema::GameEntry entry;
+	entry.gsHWFixes = {
+		{Id::AutoFlush, 2}, {Id::AlignSprite, 1}, {Id::HalfPixelOffset, 2},
+		{Id::TextureInsideRT, 1}, {Id::Mipmap, 0}, {Id::AccurateAlphaTest, 1},
+		{Id::NativeCounterDraws, 1}, {Id::RewriteLargeSTCoords, 1},
+		{Id::Deinterlace, static_cast<int>(GSInterlaceMode::BobBFF)},
+		{Id::TrilinearFiltering, static_cast<int>(TriFiltering::PS2)},
+		{Id::HWDownloadMode, static_cast<int>(GSHardwareDownloadMode::Asynchronous)},
+		{Id::MinimumBlendingLevel, static_cast<int>(AccBlendLevel::High)},
+		{Id::MaximumBlendingLevel, static_cast<int>(AccBlendLevel::Medium)},
+		{Id::CopyRoadMaximumBlendingLevel, static_cast<int>(AccBlendLevel::Basic)},
+		{Id::GetSkipCount, 1}, {Id::BeforeDraw, 2}, {Id::MoveHandler, 3},
+	};
+
+	auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_FALSE(gs.ManualUserHacks);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Disabled);
+	EXPECT_TRUE(gs.UserHacks_AlignSpriteX);
+	EXPECT_EQ(static_cast<int>(gs.UserHacks_HalfPixelOffset), 2);
+	EXPECT_EQ(gs.UserHacks_TextureInsideRt, GSTextureInRtMode::InsideTargets);
+	EXPECT_FALSE(gs.HWMipmap);
+	EXPECT_TRUE(gs.HWAccurateAlphaTest);
+	EXPECT_TRUE(gs.UserHacks_NativeCounterDraws);
+	EXPECT_TRUE(gs.UserHacks_RewriteLargeSTCoords);
+	EXPECT_EQ(gs.InterlaceMode, GSInterlaceMode::BobBFF);
+	EXPECT_EQ(gs.TriFilter, TriFiltering::PS2);
+	EXPECT_EQ(gs.HWDownloadMode, GSHardwareDownloadMode::Asynchronous);
+	EXPECT_EQ(gs.AccurateBlendingUnit, AccBlendLevel::Medium);
+	EXPECT_EQ(gs.CopyRoadMaximumBlendingLevel, static_cast<s8>(AccBlendLevel::Basic));
+	EXPECT_EQ(gs.GetSkipCountFunctionId, 1);
+	EXPECT_EQ(gs.BeforeDrawFunctionId, 2);
+	EXPECT_EQ(gs.MoveHandlerFunctionId, 3);
+
+	// Deleting the per-game claim restores the database, even if a global value differs.
+	game.DeleteValue("EmuCore/GS", "UserHacks_AutoFlushLevel");
+	gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+	EXPECT_TRUE(gs.UserHacks_AlignSpriteX);
+
+	// Explicit group suppression remains possible and does not suppress core-independent
+	// graphics choices or the renderer routine selectors.
+	game.SetBoolValue("EmuCore/GS", "UserHacks", true);
+	gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_TRUE(gs.ManualUserHacks);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, static_cast<GSHWAutoFlushLevel>(1));
+	EXPECT_FALSE(gs.UserHacks_AlignSpriteX);
+	EXPECT_EQ(gs.InterlaceMode, GSInterlaceMode::BobBFF);
+	EXPECT_EQ(gs.GetSkipCountFunctionId, 1);
+	EXPECT_EQ(gs.BeforeDrawFunctionId, 2);
+	EXPECT_EQ(gs.MoveHandlerFunctionId, 3);
+}
+
+TEST(SettingsPrecedenceApply, AndroidIndividualControlsSurviveMaskingWithoutClaimingOtherDatabaseKeys)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", true);
+	base.SetBoolValue("EmuCore/GS", "UserHacks", false);
+	base.SetFloatValue("EmuCore/GS", "upscale_multiplier", 2.0f);
+	base.SetIntValue("EmuCore/GS", "UserHacks_TCOffsetX", 12);
+	base.SetBoolValue("EmuCore/GS", "UserHacks_Disable_Safe_Features", true);
+	base.SetBoolValue("EmuCore/GS", "UserHacks_DisableRenderFixes", true);
+	base.SetBoolValue("EmuCore/GS", "UserHacks_RewriteLargeST", true);
+	base.SetBoolValue("EmuCore/GS", "UserHacks_NativeCounterDraws", true);
+	game.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_Start", 2);
+	game.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", 4);
+	GameDatabaseSchema::GameEntry entry;
+	entry.gsHWFixes = {{Id::SkipDrawStart, 8}, {Id::SkipDrawEnd, 12}, {Id::AutoFlush, 2}};
+	auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(gs.UserHacks_TCOffsetX, 12);
+	EXPECT_TRUE(gs.UserHacks_DisableSafeFeatures);
+	EXPECT_TRUE(gs.UserHacks_DisableRenderFixes);
+	EXPECT_FALSE(gs.UserHacks_RewriteLargeSTCoords);
+	EXPECT_FALSE(gs.UserHacks_NativeCounterDraws);
+	EXPECT_EQ(gs.SkipDrawStart, 2);
+	EXPECT_EQ(gs.SkipDrawEnd, 4);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+
+	// BIOS safety stripping ignores Android's independent mode and per-game pins.
+	gs.ManualUserHacks = true;
+	gs.MaskUserHacks(false, true);
+	EXPECT_EQ(gs.UserHacks_TCOffsetX, 0);
+	EXPECT_FALSE(gs.UserHacks_DisableSafeFeatures);
+	EXPECT_FALSE(gs.UserHacks_DisableRenderFixes);
+	EXPECT_EQ(gs.SkipDrawStart, 0);
+	EXPECT_EQ(gs.SkipDrawEnd, 0);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Disabled);
+}
+
+TEST(SettingsPrecedenceApply, LegacyMaskKeepsExplicitSkipDrawAndNativeCounterClaims)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetFloatValue("EmuCore/GS", "upscale_multiplier", 2.0f);
+	base.SetIntValue("EmuCore/GS", "UserHacks_AutoFlushLevel", 1);
+	game.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_Start", 2);
+	game.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", 3);
+	game.SetBoolValue("EmuCore/GS", "UserHacks_NativeCounterDraws", true);
+	GameDatabaseSchema::GameEntry entry;
+	entry.gsHWFixes = {{Id::SkipDrawStart, 8}, {Id::SkipDrawEnd, 12}, {Id::NativeCounterDraws, 0}};
+	const auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Disabled);
+	EXPECT_EQ(gs.SkipDrawStart, 2);
+	EXPECT_EQ(gs.SkipDrawEnd, 3);
+	EXPECT_TRUE(gs.UserHacks_NativeCounterDraws);
+}
+
+TEST(SettingsPrecedenceApply, ClaimedSkipDrawEndIsNotRaisedByDatabaseStart)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", true);
+	base.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_Start", 6);
+	base.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", 8);
+	game.SetIntValue("EmuCore/GS", "UserHacks_SkipDraw_End", 0);
+	GameDatabaseSchema::GameEntry entry;
+	const auto without_database = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(without_database.SkipDrawStart, 0);
+	EXPECT_EQ(without_database.SkipDrawEnd, 0);
+	entry.gsHWFixes = {{Id::SkipDrawStart, 3}, {Id::SkipDrawEnd, 5}, {Id::AutoFlush, 2}};
+	const auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(gs.SkipDrawEnd, 0);
+	EXPECT_EQ(gs.SkipDrawStart, 0);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+}
+
+TEST(SettingsPrecedenceApply, SpecialDatabaseFixesObeyTheirOwnClaimsAndDependencies)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", true);
+	base.SetIntValue("EmuCore/GS", "texture_preloading", static_cast<int>(TexturePreloadingLevel::Full));
+	base.SetBoolValue("EmuCore/GS", "paltex", false);
+	base.SetIntValue("EmuCore/GS", "deinterlace_mode", static_cast<int>(GSInterlaceMode::Automatic));
+	base.SetIntValue("EmuCore/GS", "TriFilter", static_cast<int>(TriFiltering::Automatic));
+	base.SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(GSHardwareDownloadMode::Enabled));
+	base.SetIntValue("EmuCore/GS", "accurate_blending_unit", static_cast<int>(AccBlendLevel::Maximum));
+	GameDatabaseSchema::GameEntry entry;
+	// Conditional palette conversion must see the effective preloading, regardless of YAML order.
+	entry.gsHWFixes = {
+		{Id::GPUPaletteConversion, 2}, {Id::TexturePreloading, static_cast<int>(TexturePreloadingLevel::Partial)},
+		{Id::Deinterlace, static_cast<int>(GSInterlaceMode::BobTFF)},
+		{Id::TrilinearFiltering, static_cast<int>(TriFiltering::Off)},
+		{Id::HWDownloadMode, static_cast<int>(GSHardwareDownloadMode::Asynchronous)},
+		{Id::MaximumBlendingLevel, static_cast<int>(AccBlendLevel::Medium)},
+		{Id::CopyRoadMaximumBlendingLevel, static_cast<int>(AccBlendLevel::Basic)},
+		{Id::AutoFlush, 2}
+	};
+	auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_EQ(gs.TexturePreloading, TexturePreloadingLevel::Partial);
+	EXPECT_FALSE(gs.GPUPaletteConversion);
+	EXPECT_EQ(gs.InterlaceMode, GSInterlaceMode::BobTFF);
+	EXPECT_EQ(gs.TriFilter, TriFiltering::Off);
+	EXPECT_EQ(gs.HWDownloadMode, GSHardwareDownloadMode::Asynchronous);
+	EXPECT_EQ(gs.AccurateBlendingUnit, AccBlendLevel::Medium);
+
+	// Explicit default values in the game layer also claim their setting.
+	game.SetIntValue("EmuCore/GS", "texture_preloading", static_cast<int>(TexturePreloadingLevel::Full));
+	game.SetIntValue("EmuCore/GS", "deinterlace_mode", static_cast<int>(GSInterlaceMode::Automatic));
+	game.SetIntValue("EmuCore/GS", "TriFilter", static_cast<int>(TriFiltering::Automatic));
+	game.SetIntValue("EmuCore/GS", "HWDownloadMode", static_cast<int>(GSHardwareDownloadMode::Enabled));
+	game.SetIntValue("EmuCore/GS", "accurate_blending_unit", static_cast<int>(AccBlendLevel::Maximum));
+	gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_TRUE(gs.GPUPaletteConversion);
+	EXPECT_EQ(gs.InterlaceMode, GSInterlaceMode::Automatic);
+	EXPECT_EQ(gs.TriFilter, TriFiltering::Automatic);
+	EXPECT_EQ(gs.HWDownloadMode, GSHardwareDownloadMode::Enabled);
+	EXPECT_EQ(gs.AccurateBlendingUnit, AccBlendLevel::Maximum);
+	EXPECT_EQ(gs.CopyRoadMaximumBlendingLevel, -1);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+
+	game.SetBoolValue("EmuCore/GS", "paltex", false);
+	gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_FALSE(gs.GPUPaletteConversion);
+	EXPECT_EQ(gs.TexturePreloading, TexturePreloadingLevel::Full);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+}
+
+TEST(SettingsPrecedenceApply, NativeResolutionStillDisablesUpscaleOnlyFixes)
+{
+	using Id = GameDatabaseSchema::GSHWFixId;
+	MemorySettingsInterface base, game;
+	base.SetBoolValue("EmuCore/GS", "AndroidIndividualHardwareFixes", true);
+	base.SetFloatValue("EmuCore/GS", "upscale_multiplier", 1.0f);
+	game.SetIntValue("EmuCore/GS", "UserHacks_TCOffsetX", 12);
+	game.SetIntValue("EmuCore/GS", "UserHacks_HalfPixelOffset", 2);
+	GameDatabaseSchema::GameEntry entry;
+	entry.gsHWFixes = {{Id::AlignSprite, 1}, {Id::HalfPixelOffset, 3}, {Id::AutoFlush, 2}};
+	const auto gs = LoadIndividualHardwareFixes(base, game, entry);
+	EXPECT_FALSE(gs.UserHacks_AlignSpriteX);
+	EXPECT_EQ(gs.UserHacks_HalfPixelOffset, GSHalfPixelOffset::Off);
+	EXPECT_EQ(gs.UserHacks_TCOffsetX, 0);
+	EXPECT_EQ(gs.UserHacks_AutoFlush, GSHWAutoFlushLevel::Enabled);
+}
+
 // backThread is not read: the thread placement turns the split on by measurement. An entry turns nothing on or off.
 TEST(SettingsPrecedenceApply, TheDatabasesBackThreadTurnsNothingOn)
 {
@@ -1269,4 +1770,89 @@ TEST(SettingsCopyFilter, OnlyTheChangedValueIsWritten)
 	EXPECT_EQ(CountKeys(dest, "EmuCore/Gamefixes"), 1u);
 	EXPECT_TRUE(dest.ContainsValue("EmuCore/Gamefixes", "EETimingHack"));
 	EXPECT_EQ(CountKeys(dest, "EmuCore/GS"), 0u);
+}
+
+TEST(Dev9DnsSettings, DistinctAddressesRoundTrip)
+{
+	MemorySettingsInterface input;
+	input.SetStringValue("DEV9/Eth", "DNS1", "1.2.3.4");
+	input.SetStringValue("DEV9/Eth", "DNS2", "5.6.7.8");
+	input.SetStringValue("DEV9/Eth", "ModeDNS1", "Manual");
+	input.SetStringValue("DEV9/Eth", "ModeDNS2", "Manual");
+	Pcsx2Config::DEV9Options options;
+	SettingsLoadWrapper load(input);
+	options.LoadSave(load);
+	EXPECT_EQ(options.DNS1[0], 1);
+	EXPECT_EQ(options.DNS2[0], 5);
+	MemorySettingsInterface output;
+	SettingsSaveWrapper save(output);
+	options.LoadSave(save);
+	EXPECT_EQ(output.GetStringValue("DEV9/Eth", "DNS1", ""), "1.2.3.4");
+	EXPECT_EQ(output.GetStringValue("DEV9/Eth", "DNS2", ""), "5.6.7.8");
+	Pcsx2Config::DEV9Options reloaded;
+	SettingsLoadWrapper reload(output);
+	reloaded.LoadSave(reload);
+	EXPECT_EQ(reloaded.DNS1[3], 4);
+	EXPECT_EQ(reloaded.DNS2[3], 8);
+	EXPECT_EQ(reloaded.ModeDNS1, Pcsx2Config::DEV9Options::DnsMode::Manual);
+	EXPECT_EQ(reloaded.ModeDNS2, Pcsx2Config::DEV9Options::DnsMode::Manual);
+
+#if defined(_WIN32) || defined(__POSIX__)
+	// Exercise the actual offer and renewal reply with the reloaded values.
+	using namespace PacketReader;
+	using namespace PacketReader::IP;
+	using namespace PacketReader::IP::UDP;
+	using namespace PacketReader::IP::UDP::DHCP;
+	struct RestoreDev9
+	{
+		Pcsx2Config::DEV9Options saved = EmuConfig.DEV9;
+		~RestoreDev9() { EmuConfig.DEV9 = saved; }
+	} restore;
+	EmuConfig.DEV9 = reloaded;
+	InternalServers::DHCP_Server server([] {});
+	server.Init(nullptr, IP_Address{{{192, 0, 2, 100}}},
+		IP_Address{{{255, 255, 255, 0}}}, IP_Address{{{192, 0, 2, 1}}});
+	for (const u8 message : {1, 3, 3})
+	{
+		// BOOTP fixed header, magic cookie, message type, DNS request, end.
+		u8 bytes[248]{};
+		bytes[0] = 1;
+		bytes[1] = 1;
+		bytes[2] = 6;
+		bytes[236] = 99;
+		bytes[237] = 130;
+		bytes[238] = 83;
+		bytes[239] = 99;
+		bytes[240] = 53;
+		bytes[241] = 1;
+		bytes[242] = message;
+		bytes[243] = 55;
+		bytes[244] = 1;
+		bytes[245] = 6;
+		bytes[246] = 255;
+		if (message == 3)
+		{
+			bytes[12] = 192;
+			bytes[14] = 2;
+			bytes[15] = 100;
+		}
+		UDP_Packet request(new PayloadPtr(bytes, sizeof(bytes)));
+		request.sourcePort = 68;
+		request.destinationPort = 67;
+		ASSERT_TRUE(server.Send(&request));
+		std::unique_ptr<UDP_Packet> reply(server.Recv());
+		ASSERT_NE(reply, nullptr);
+		const auto* dhcp = static_cast<const DHCP_Packet*>(reply->GetPayload());
+		const DHCPopDNS* dns = nullptr;
+		for (const auto* option : dhcp->options)
+		{
+			if (option->GetCode() == 6)
+				dns = static_cast<const DHCPopDNS*>(option);
+		}
+		ASSERT_NE(dns, nullptr);
+		ASSERT_EQ(dns->dnsServers.size(), 2u);
+		EXPECT_EQ(dns->dnsServers[0], (IP_Address{{{1, 2, 3, 4}}}));
+		EXPECT_EQ(dns->dnsServers[1], (IP_Address{{{5, 6, 7, 8}}}));
+	}
+#endif
 }

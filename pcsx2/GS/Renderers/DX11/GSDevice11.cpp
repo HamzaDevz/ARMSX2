@@ -70,7 +70,6 @@ GSDevice11::GSDevice11()
 	m_features.provoking_vertex_last = false;
 	m_features.point_expand = false;
 	m_features.line_expand = false;
-	m_features.prefer_new_textures = false;
 	m_features.dxt_textures = false;
 	m_features.bptc_textures = false;
 	m_features.framebuffer_fetch = false;
@@ -862,9 +861,11 @@ bool GSDevice11::CreateSwapChain()
 			m_dev.get(), window_hwnd, &fs_sd_desc, &fs_desc, fullscreen_output.get(), m_swap_chain.put());
 		if (FAILED(hr))
 		{
-			Console.Warning("D3D11: Failed to create fullscreen swap chain, trying windowed.");
+			Console.Warning("D3D11: Failed to create fullscreen swap chain: 0x%08X, trying windowed.", hr);
 			m_is_exclusive_fullscreen = false;
 			m_using_allow_tearing = m_allow_tearing_supported && m_using_flip_model_swap_chain;
+			if (m_using_allow_tearing)
+				swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 		}
 	}
 
@@ -874,22 +875,26 @@ bool GSDevice11::CreateSwapChain()
 			m_using_flip_model_swap_chain ? "flip-discard" : "discard");
 		hr = m_dxgi_factory->CreateSwapChainForHwnd(
 			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
-	}
 
-	if (FAILED(hr) && m_using_flip_model_swap_chain)
-	{
-		Console.Warning("D3D11: Failed to create a flip-discard swap chain, trying discard.");
-		swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-		swap_chain_desc.Flags = 0;
-		m_using_flip_model_swap_chain = false;
-		m_using_allow_tearing = false;
-
-		hr = m_dxgi_factory->CreateSwapChainForHwnd(
-			m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
 		if (FAILED(hr))
 		{
-			Console.Error("D3D11: CreateSwapChainForHwnd failed: 0x%08X", hr);
-			return false;
+			if (m_using_flip_model_swap_chain)
+			{
+				Console.Warning("D3D11: Failed to create a flip-discard swap chain, trying discard.");
+				swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+				swap_chain_desc.Flags = 0;
+				m_using_flip_model_swap_chain = false;
+				m_using_allow_tearing = false;
+
+				hr = m_dxgi_factory->CreateSwapChainForHwnd(
+					m_dev.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
+			}
+
+			if (FAILED(hr))
+			{
+				Console.Error("D3D11: Failed to create windowed swap chain: 0x%08X", hr);
+				return false;
+			}
 		}
 	}
 
@@ -1679,27 +1684,16 @@ void GSDevice11::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTextur
 	DrawPrimitive();
 }
 
-void GSDevice11::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, PresentShader shader, float shaderTime, Filter filter)
+void GSDevice11::PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect, PresentShader shader, Filter filter)
 {
 	g_perfmon.Put(GSPerfMon::TextureCopies, 1);
 
 	CommitClear(sTex);
 
-	GSVector2i ds;
-	if (dTex)
-	{
-		ds = dTex->GetSize();
-		OMSetRenderTargets(dTex, nullptr, nullptr);
-	}
-	else
-	{
-		ds = GSVector2i(m_window_info.surface_width, m_window_info.surface_height);
-	}
-
+	const GSVector2i ds(GetWindowSize());
 	DisplayConstantBuffer cb;
 	cb.SetSource(sRect, sTex->GetSize());
 	cb.SetTarget(dRect, ds);
-	cb.SetTime(shaderTime);
 	UpdateSubresource(m_present.ps_cb.get(), &cb, &m_present.cb_uniforms, sizeof(cb));
 
 	// om
@@ -2807,11 +2801,6 @@ void GSDevice11::PSSetShaderResource(int i, GSTexture* sr)
 void GSDevice11::PSSetSamplerState(ID3D11SamplerState* ss0)
 {
 	m_state.ps_pending_ss[0] = ss0;
-}
-
-void GSDevice11::ClearSamplerCache()
-{
-	m_ps_ss.clear();
 }
 
 void GSDevice11::PSSetShader(ID3D11PixelShader* ps, ID3D11Buffer* ps_cb)

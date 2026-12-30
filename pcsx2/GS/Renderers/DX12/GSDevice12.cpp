@@ -1164,9 +1164,11 @@ bool GSDevice12::CreateSwapChain()
 			&fs_desc, fullscreen_output.get(), m_swap_chain.put());
 		if (FAILED(hr))
 		{
-			Console.Warning("D3D12: Failed to create fullscreen swap chain, trying windowed.");
+			Console.Warning("D3D12: Failed to create fullscreen swap chain: 0x%08X, trying windowed.", hr);
 			m_is_exclusive_fullscreen = false;
 			m_using_allow_tearing = m_allow_tearing_supported;
+			if (m_using_allow_tearing)
+				swap_chain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 		}
 	}
 
@@ -1177,7 +1179,10 @@ bool GSDevice12::CreateSwapChain()
 			m_command_queue.get(), window_hwnd, &swap_chain_desc, nullptr, nullptr, m_swap_chain.put());
 
 		if (FAILED(hr))
-			Console.Warning("D3D12: Failed to create windowed swap chain.");
+		{
+			Console.Error("D3D12: Failed to create windowed swap chain: 0x%08X", hr);
+			return false;
+		}
 	}
 
 	// MWA needs to be called on the correct factory.
@@ -1535,7 +1540,6 @@ bool GSDevice12::CheckFeatures(const u32& vendor_id)
 	m_features.multidraw_fb_copy = false;
 	m_features.broken_point_sampler = false;
 	m_features.primitive_id = true;
-	m_features.prefer_new_textures = true;
 	m_features.provoking_vertex_last = false;
 	m_features.point_expand = false;
 	m_features.line_expand = false;
@@ -1859,25 +1863,17 @@ void GSDevice12::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, GSTextur
 		GetConvertPipeline(shader), filter, allow_discard);
 }
 
-void GSDevice12::DoStretchRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
+void GSDevice12::PresentRect(GSTexture* sTex, const GSVector4& sRect, const GSVector4& dRect,
 	PresentShader shader, Filter filter)
-{
-	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, nullptr, dRect,
-		m_present[static_cast<u32>(shader)].get(), filter, true);
-}
-
-void GSDevice12::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
-	PresentShader shader, float shaderTime, Filter filter)
 {
 	DisplayConstantBuffer cb;
 	cb.SetSource(sRect, sTex->GetSize());
-	cb.SetTarget(dRect, dTex ? dTex->GetSize() : GSVector2i(GetWindowWidth(), GetWindowHeight()));
-	cb.SetTime(shaderTime);
+	cb.SetTarget(dRect, GetWindowSize());
 	SetUtilityRootSignature();
 	SetUtilityPushConstants(&cb, sizeof(cb));
 
-	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, static_cast<GSTexture12*>(dTex), dRect,
-		m_present[static_cast<int>(shader)].get(), filter, true);
+	DoStretchRect(static_cast<GSTexture12*>(sTex), sRect, nullptr, dRect, m_present[static_cast<int>(shader)].get(),
+		filter, true);
 }
 
 void GSDevice12::DoUpdateCLUTTexture(
@@ -2726,20 +2722,6 @@ bool GSDevice12::GetSampler(D3D12DescriptorHandle* cpu_handle, GSHWDrawConfig::S
 	m_device.get()->CreateSampler(&sd, *cpu_handle);
 	m_samplers.emplace(ss.key, *cpu_handle);
 	return true;
-}
-
-void GSDevice12::ClearSamplerCache()
-{
-	ExecuteCommandList(false);
-	for (const auto& it : m_samplers)
-		m_sampler_heap_manager.Free(it.second.index);
-	m_samplers.clear();
-	InvalidateSamplerGroups();
-	InitializeSamplers();
-
-	m_utility_sampler_gpu = m_point_sampler_cpu;
-	m_tfx_samplers_handle_gpu.Clear();
-	m_dirty_flags |= DIRTY_FLAG_TFX_SAMPLERS;
 }
 
 bool GSDevice12::GetTextureGroupDescriptors(

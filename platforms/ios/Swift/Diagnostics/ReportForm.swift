@@ -4,7 +4,7 @@
 import Foundation
 
 // Raw values are the English text that goes into the report; the sheet localizes only what it shows.
-enum ReportKind: String, CaseIterable, Identifiable {
+enum ReportKind: String, CaseIterable, Identifiable, Codable {
     case crash = "Crash"
     case freeze = "Freeze"
     case wontBoot = "Won't boot"
@@ -19,7 +19,7 @@ enum ReportKind: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum ReportPlace: String, CaseIterable, Identifiable {
+enum ReportPlace: String, CaseIterable, Identifiable, Codable {
     case boot = "Boot / BIOS"
     case menu = "Menu"
     case inGame = "In-game"
@@ -32,7 +32,7 @@ enum ReportPlace: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct ReportForm: Equatable {
+struct ReportForm: Equatable, Codable {
     static let fieldLimit = 2000
 
     var kinds: [ReportKind] = []
@@ -65,4 +65,36 @@ struct ReportExtras: Sendable {
     var photoJPEG: Data?
     var pausedFramePNG: Data?
     var crashFiles: [URL] = []
+    var capture: GSCaptureFiles?
+    var saveState: GSCaptureState?
+    /// summary.md's Graphics capture block, empty without one.
+    var captureSummary = ""
+}
+
+/// The form as last typed, kept until it is shared: closing the sheet, or a game that crashes on resume after a
+/// capture, must not take the tester's words with it. The next sheet for the same session gets them back.
+enum ReportDraft {
+    private static let key = "ARMSX2ReportDraft"
+    private struct Stored: Codable {
+        let session: String
+        let saved: Date
+        let form: ReportForm
+    }
+
+    static func save(_ form: ReportForm, session: String) {
+        guard !form.isEmpty, let data = try? JSONEncoder().encode(Stored(session: session, saved: Date(), form: form)) else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+
+    /// The draft for this session, at most a day old.
+    static func restore(session: String) -> ReportForm? {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let stored = try? JSONDecoder().decode(Stored.self, from: data),
+              stored.session == session, Date().timeIntervalSince(stored.saved) < 86_400 else { return nil }
+        return stored.form
+    }
+
+    static func clear(session: String) {
+        if restore(session: session) != nil { UserDefaults.standard.removeObject(forKey: key) }
+    }
 }

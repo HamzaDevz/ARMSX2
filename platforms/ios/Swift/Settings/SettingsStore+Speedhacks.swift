@@ -35,6 +35,13 @@ extension SettingsStore {
     static let _vu1ThreadChoiceConfig = Setting<Int>(
         section: "EmuCore/Speedhacks", key: "VU1ThreadChoice", default: 0,
         codec: .threadChoice)
+    // No rows for these two: the core finds no fast-core count on Apple devices and never starts the thread.
+    static let _iopThreadChoiceConfig = Setting<Int>(
+        section: "EmuCore/Speedhacks", key: "IOPThreadChoice", default: 0,
+        codec: .threadChoice)
+    static let _iopThreadLagConfig = Setting<Int>(
+        section: "EmuCore/Speedhacks", key: "iopThreadLag", default: 4_915_200,
+        codec: .int)
     static let _vu1InstantConfig = Setting<Bool>(
         section: "EmuCore/Speedhacks", key: "vu1Instant", default: true,
         codec: .bool)

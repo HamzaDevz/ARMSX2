@@ -27,10 +27,6 @@ import androidx.compose.runtime.setValue
  * port means the pad plays for no one and its input is dropped.
  */
 object PadRouter {
-    // Nintendo USB/Bluetooth vendor id. A Joy-Con pair enumerates as TWO InputDevices
-    // (L + R) under this vendor, but they are one physical controller — so both halves
-    // are routed to a single port instead of being split across players.
-    private const val NINTENDO_VENDOR_ID = 0x057E
     // The handheld's own pad, which gives Player 1 up to any pad that joins
     private const val BUILT_IN_CONTROLLER_NAME = "Odin Controller"
     /** Unified slot count: 2 port mains + 6 multitap slots. */
@@ -222,6 +218,19 @@ object PadRouter {
         }
         return false
     }
+
+    /** The controller [deviceId] is part of, or null when it is not a gamepad or joystick. The two halves
+     *  of a Joy-Con pair are one controller; any other device is a controller of its own. */
+    fun controllerOf(deviceId: Int): Int? {
+        if (deviceId in syntheticPads) return deviceId
+        val dev = runCatching { InputDevice.getDevice(deviceId) }.getOrNull() ?: return null
+        if (JoyCon.isHalf(dev.vendorId, dev.productId)) return JOY_CON_PAIR
+        val pad = dev.supportsSource(InputDevice.SOURCE_GAMEPAD) || dev.supportsSource(InputDevice.SOURCE_JOYSTICK)
+        return if (pad) deviceId else null
+    }
+
+    /** What [controllerOf] says for both Joy-Cons. No input device has this id. */
+    private const val JOY_CON_PAIR = Int.MIN_VALUE
 
     /**
      * A pad we deliver ourselves, and the slot it belongs to.
@@ -445,13 +454,13 @@ object PadRouter {
         // Fast path: already-claimed nodes (no InputDevice lookup).
         for (i in slots.indices) if (slots[i] == deviceId) return i
         val dev = InputDevice.getDevice(deviceId)
-        // Nintendo Joy-Cons (vendor 0x057E) enumerate as TWO InputDevices — the L and R
-        // halves of ONE physical controller. Collapse BOTH onto Player 1 (port 0) so a
-        // pair drives a single PS2 pad instead of splitting across P1/P2 (which made a
-        // 1-player game respond to only one half, and a co-op game see two controllers).
-        // They never claim a slot, so onPlayer2Joined stays silent for a lone pair. Gated
-        // strictly on the Nintendo vendor id — every other controller keeps its routing.
-        if (dev?.vendorId == NINTENDO_VENDOR_ID) return 0
+        // Joy-Cons enumerate as TWO InputDevices — the L and R halves of ONE physical
+        // controller. Collapse BOTH onto Player 1 (port 0) so a pair drives a single PS2 pad
+        // instead of splitting across P1/P2 (which made a 1-player game respond to only one
+        // half, and a co-op game see two controllers). They never claim a slot, so
+        // onPlayer2Joined stays silent for a lone pair. Only the halves: Nintendo's other
+        // controllers, and pads that present themselves as one, claim a slot like any other.
+        if (dev != null && JoyCon.isHalf(dev.vendorId, dev.productId)) return 0
         // Only a real GAMEPAD/JOYSTICK node may claim a slot. One physical controller
         // (notably a DualSense over Bluetooth) enumerates as SEVERAL InputDevices — a
         // gamepad node PLUS a touchpad/mouse node. Gating claims to gamepad sources stops

@@ -53,6 +53,7 @@
 #include "common/StringUtil.h"
 #include "common/Timer.h"
 
+#include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QMessageBox>
@@ -390,7 +391,7 @@ void EmuThread::run()
 	connectSignals();
 
 	// Common host initialization (VM setup, etc).
-	if (!VMManager::Internal::CPUThreadInitialize())
+	if (!VMManager::Internal::CPUThreadInitialize(/*enable_fast_forward_graphics=*/true))
 	{
 		VMManager::Internal::CPUThreadShutdown();
 		QMetaObject::invokeMethod(qApp, &QCoreApplication::quit, Qt::QueuedConnection);
@@ -417,11 +418,8 @@ void EmuThread::run()
 
 			case VMState::Running:
 				m_event_loop->processEvents(QEventLoop::AllEvents);
-				VMManager::Execute();
-				continue;
-
-			case VMState::Resetting:
-				VMManager::Reset();
+				if (VMManager::GetState() == VMState::Running)
+					VMManager::Execute();
 				continue;
 
 			case VMState::Stopping:
@@ -816,6 +814,7 @@ void EmuThread::onApplicationStateChanged(Qt::ApplicationState state)
 	const bool focus_loss = (state != Qt::ApplicationActive);
 	if (focus_loss)
 	{
+		VMManager::Internal::CancelTurboHold();
 		if (m_pause_on_focus_loss && !m_was_paused_by_focus_loss && VMManager::GetState() == VMState::Running)
 		{
 			m_was_paused_by_focus_loss = true;
@@ -1114,6 +1113,10 @@ void Host::OnSaveStateLoaded(const std::string_view filename, bool was_successfu
 	emit g_emu_thread->onSaveStateLoaded(QtUtils::StringViewToQString(filename), was_successful);
 }
 
+void Host::OnSaveStateSaving(const std::string_view filename)
+{
+}
+
 void Host::OnSaveStateSaved(const std::string_view filename)
 {
 	emit g_emu_thread->onSaveStateSaved(QtUtils::StringViewToQString(filename));
@@ -1248,7 +1251,7 @@ void Host::RunOnCPUThread(std::function<void()> function, bool block /* = false 
 
 void Host::RunOnGSThread(std::function<void()> function)
 {
-	RunOnCPUThread([fn = std::move(function)] { MTGS::RunOnGSThread(std::move(fn)); });
+	MTGS::RunOnGSThread(std::move(function));
 }
 
 void Host::RefreshGameListAsync(bool invalidate_cache)
@@ -1355,6 +1358,8 @@ bool QtHost::InitializeConfig()
 			return false;
 		}
 
+		if (s_base_settings_interface->IsFileUnread())
+			s_base_settings_interface->Clear(); // or it could not be replaced
 		VMManager::SetDefaultSettings(*s_base_settings_interface, true, true, true, true, true);
 
 		// Flag for running the setup wizard if this is our first run. We want to run it next time if they don't finish it.
@@ -1385,12 +1390,11 @@ bool QtHost::InitializeConfig()
 
 	// Layer secrets ini on top
 	const std::string secrets_path = Path::Combine(EmuFolders::Settings, "secrets.ini");
-	const bool secrets_settings_exists = FileSystem::FileExists(secrets_path.c_str());
 	Console.WriteLnFmt("Loading secrets from {}.", secrets_path);
 
 	s_secrets_settings_interface = std::make_unique<INISettingsInterface>(std::move(secrets_path));
 	Host::Internal::SetSecretsSettingsLayer(s_secrets_settings_interface.get());
-	if (!secrets_settings_exists || !s_secrets_settings_interface->Load())
+	if (!s_secrets_settings_interface->Load())
 	{
 		if (!s_base_settings_interface->Save(&error))
 		{
@@ -1436,12 +1440,26 @@ void QtHost::SaveSettings()
 {
 	pxAssertRel(!g_emu_thread->isOnEmuThread(), "Saving should happen on the UI thread.");
 
+	// Told once, and again after they could be saved in between. The settings are all in memory.
+	static bool told = false;
+	Error error;
+	bool saved;
 	{
-		Error error;
 		auto lock = Host::GetSettingsLock();
-		if (!s_base_settings_interface->Save(&error))
-			Console.ErrorFmt("Failed to save settings: {}", error.GetDescription());
+		saved = s_base_settings_interface->Save(&error);
 	}
+	if (!saved)
+	{
+		Console.ErrorFmt("Failed to save settings: {}", error.GetDescription());
+		if (!told)
+		{
+			Host::ReportErrorAsync(TRANSLATE_SV("QtHost", "Error"),
+				fmt::format(TRANSLATE_FS("QtHost", "The global settings could not be saved:\n{}\n\nThey stay as you set them until "
+												   "ARMSX2 is closed, and are saved with the next change that can be saved."),
+					error.GetDescription()));
+		}
+	}
+	told = !saved;
 
 	if (s_settings_save_timer)
 	{
@@ -1555,43 +1573,36 @@ std::string QtHost::GetRuntimeDownloadedResourceURL(std::string_view name)
 
 void QtHost::NoteGameSettingEdited(SettingsInterface* sif, const char* section, const char* key)
 {
-	AutoTune::DisableForManualChange(*sif, section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+	AutoTune::NoteManualEdit(*static_cast<INISettingsInterface*>(sif), section, key, Host::GetBaseBoolSettingValue("EmuCore", "AutoTune", false));
+}
+
+bool QtHost::RereadGameSettings(SettingsInterface* sif)
+{
+	return static_cast<INISettingsInterface*>(sif)->Reload();
 }
 
 bool QtHost::SaveGameSettings(SettingsInterface* sif, bool delete_if_empty)
 {
 	INISettingsInterface* ini = static_cast<INISettingsInterface*>(sif);
 	Error error;
-
-	// if there's no keys, just toss the whole thing out
-	if (delete_if_empty && ini->IsEmpty())
+	bool saved;
+	if (delete_if_empty)
 	{
-		INFO_LOG("Removing empty gamesettings ini {}", Path::GetFileName(ini->GetFileName()));
-		if (FileSystem::FileExists(ini->GetFileName().c_str()) &&
-			!FileSystem::DeleteFilePath(ini->GetFileName().c_str(), &error))
-		{
-			Host::ReportErrorAsync(
-				TRANSLATE_SV("QtHost", "Error"),
-				fmt::format(TRANSLATE_FS("QtHost", "An error occurred while deleting empty game settings:\n{}"),
-					error.GetDescription()));
-			return false;
-		}
-
-		return true;
+		saved = ini->SaveOrDelete(&error);
+	}
+	else
+	{
+		ini->RemoveEmptySections();
+		saved = ini->Save(&error);
 	}
 
-	// clean unused sections, stops the file being bloated
-	sif->RemoveEmptySections();
-
-	if (!sif->Save(&error))
+	if (!saved)
 	{
 		Host::ReportErrorAsync(
 			TRANSLATE_SV("QtHost", "Error"),
 			fmt::format(TRANSLATE_FS("QtHost", "An error occurred while saving game settings:\n{}"), error.GetDescription()));
-		return false;
 	}
-
-	return true;
+	return saved;
 }
 
 std::optional<bool> QtHost::DownloadFile(QWidget* parent, const QString& title, std::string url, std::vector<u8>* data)
@@ -2553,7 +2564,13 @@ int main(int argc, char* argv[])
 	if (!s_batch_mode)
 		g_main_window->refreshGameList(false, false);
 	else
+	{
 		GameList::Refresh(false, true);
+
+		// Big Picture looks for missing covers when no game runs. With a game to boot, that is only as the program ends.
+		if (!autoboot)
+			FullscreenUI::OnGameListRefreshed();
+	}
 
 	// Don't bother showing the window in no-gui mode.
 	if (!s_nogui_mode)
@@ -2595,6 +2612,8 @@ int main(int argc, char* argv[])
 shutdown_and_exit:
 	// Shutting down.
 	EmuThread::stop();
+	// An achievements login that is still on its way uses the main window and the settings.
+	QThreadPool::globalInstance()->waitForDone();
 	if (g_main_window)
 	{
 		g_main_window->close();

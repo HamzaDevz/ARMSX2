@@ -28,6 +28,9 @@ struct FramePacingSettingsView: View {
                     SettingsNote("Limiter is OFF. Games can run above normal speed and may draw more power.",
                                  warning: true)
                 }
+                SettingsPicker("Frame Skip", id: "settings.frame-pacing.frame-skip",
+                               selection: $settings.frameSkip, options: SettingsOptions.frameSkip,
+                               line: "Shows fewer frames. The game still runs at full speed.", default: 0)
                 NumberRow(.vsyncQueueSize, value: $settings.vsyncQueueSize, settings: settings)
                     .settingsRow("settings.frame-pacing.queue-size", line: "Lower responds faster, higher is smoother.")
                 SettingsToggle("Sync to Host Refresh", id: "settings.frame-pacing.sync-to-host-refresh",
@@ -53,8 +56,8 @@ struct FramePacingSettingsView: View {
                 ) {
                     settings.applyFramePacingPreset(.optimal)
                     settings.framePacingPreset = .optimal
+                    settings.frameSkip = 0
                 }
-                .uiCriticalForegroundStyle()
             }
         }
         .navigationTitle(settings.localized("Frame Pacing"))
@@ -65,6 +68,7 @@ struct FramePacingSettingsView: View {
         FramePacingPreset.allCases.map(rowID) + ["settings.frame-pacing.limiter"]
             + (settings.frameLimiterEnabled ? ["settings.frame-pacing.target-fps"] : [])
             + [
+                "settings.frame-pacing.frame-skip",
                 "settings.frame-pacing.queue-size",
                 "settings.frame-pacing.sync-to-host-refresh",
                 "settings.frame-pacing.audio-buffer",
@@ -77,6 +81,9 @@ struct FramePacingSettingsView: View {
 
     private func baseRate(_ title: String, _ rate: Float) -> some View {
         LabeledContent(settings.localized(title), value: String(format: "%.2f FPS", rate))
+#if ARMSX2_PS2_MODE
+            .ps2Line(settings.localized(title), String(format: "%.2f FPS", rate))
+#endif
     }
 
     private func presetRow(_ preset: FramePacingPreset) -> some View {
@@ -102,6 +109,9 @@ struct FramePacingSettingsView: View {
         .controllerAccessibilityActionTarget(label: settings.localized(preset.label)) {
             settings.framePacingPreset = preset
         }
+#if ARMSX2_PS2_MODE
+        .ps2Selected(isSelected, preset.caption, preset.details)
+#endif
         .settingsRow(rowID(preset))
     }
 }

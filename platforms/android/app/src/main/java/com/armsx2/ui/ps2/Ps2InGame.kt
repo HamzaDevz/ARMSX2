@@ -246,6 +246,11 @@ internal fun Ps2InGameMenu() {
         })
         rows["bugReport"] = listOf(Ps2Node.Action("ingame.report", reportWord) { com.armsx2.ui.bugreport.BugReportFlow.openInGame(context) })
         for (a in arcade) rows[a.key.removePrefix("pause.action.")] = listOf(a)
+        com.armsx2.arcade.ArcadeCards.ps2Node(
+            ask = { title, message, yes -> c.ask("$title\n$message", yes = I18n.get("action.delete"), onYes = yes) },
+            notify = { Ps2Notices.show(it, long = true) },
+            done = { key -> if (c.levels.lastOrNull()?.node?.key == key) c.closeTo(c.levels.size - 1) },
+        )?.let { rows["arcadeCards"] = listOf(it) }
         rows["close"] = listOf(Ps2Node.Action("ingame.close", closeWord, sub = title) { c.ask("$closeAsk?\n$title", yes = closeWord) { MainActivityRuntime.closeGame() } })
         rows["card.saveSlots"] = listOf(saveNode, loadNode)
         rows["card.onScreen"] = listOf(onScreen)
@@ -548,7 +553,7 @@ private fun ps2HostingNode(c: Ps2Controller): Ps2Node.Folder {
                         lobby != null -> {
                             val shown = com.armsx2.remoteplay.RemotePlayLobby.display(lobby)
                             add(Ps2Node.Action("rp.host.code", lobbyCode, sub = shown) {})
-                            add(Ps2Node.Action("rp.host.share", share) { com.armsx2.remoteplay.shareText(context, I18n.get("remoteplay.invite.lobbyShare").format(shown)) })
+                            add(Ps2Node.Action("rp.host.share", share) { com.armsx2.remoteplay.shareText(context, com.armsx2.remoteplay.lobbyShareText(lobby)) })
                             add(Ps2Node.Action("rp.host.copy", copy) { com.armsx2.remoteplay.copyText(context, shown) })
                             add(Ps2Node.Line("rp.host.lobbyWaiting", lobbyWaiting, Ps2LineStyle.DIM))
                         }

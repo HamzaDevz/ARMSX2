@@ -8,6 +8,8 @@
 #include "pcsx2/INISettingsInterface.h"
 #include "common/Error.h"
 
+#include <algorithm>
+
 #include "IOSRuntime.h"
 
 extern "C" void ARMSX2_PostRetroAchievementsStateChanged(void)
@@ -62,9 +64,7 @@ extern "C" void ARMSX2_PostRetroAchievementsIndicatorsChanged(void)
 
 extern "C" void ARMSX2_FlushRetroAchievementsInBackground(void)
 {
-    if (!Achievements::IsActive())
-        return;
-
+    // Also without a client: unlocks of an earlier one can still be on their way. With nothing left the flush returns at once.
     __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
     void (^end)(void) = ^{
         if (task == UIBackgroundTaskInvalid)
@@ -358,6 +358,7 @@ static NSURL* ARMSX2RALibraryCacheURL(NSString* name)
 
 static NSString* ARMSX2RADiscHash(NSString* path)
 {
+    path = ARMSX2DiscsAtPath(path).firstObject ?: path;
     NSDictionary* attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
     if (!attributes)
         return nil;
@@ -370,8 +371,8 @@ static NSString* ARMSX2RADiscHash(NSString* path)
 
     std::string hash;
     {
-        // Hashing repoints the global CDVD: hold the boot gate, as ARMSX2PopulateGameListEntryForISO does.
-        const std::lock_guard<std::mutex> bootLock(s_vmMutex);
+        // Hashing repoints the global CDVD: hold the disc read lock, as ARMSX2PopulateGameListEntryForISO does.
+        const std::lock_guard<std::mutex> readLock(s_discReadMutex);
         if (s_vmThreadActive.load(std::memory_order_acquire) || s_requestVMBoot.load(std::memory_order_acquire))
             return nil;
         hash = Achievements::GetGameHashForImage(path.UTF8String);
@@ -444,6 +445,15 @@ static NSDictionary<NSNumber*, NSArray<NSNumber*>*>* ARMSX2RAUserProgress()
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{ callback(result); });
+    });
+}
+
++ (void)fetchRetroAchievementsSetsForImage:(NSString*)path completion:(void (^)(NSString* _Nonnull))completion {
+    void (^callback)(NSString* _Nonnull) = [completion copy];
+    dispatch_async(ARMSX2RALibraryQueue(), ^{
+        NSString* hash = ARMSX2RADiscHash(path);
+        NSString* json = hash ? ARMSX2NSStringFromStdString(Achievements::GetGameSetsJSONForHash(hash.UTF8String)) : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{ callback(json); });
     });
 }
 
@@ -605,6 +615,41 @@ static NSDictionary<NSNumber*, NSArray<NSNumber*>*>* ARMSX2RAUserProgress()
     });
 }
 
++ (void)setRetroAchievementsOverlayPosition:(int)position {
+    const int value = std::clamp(position, 0, static_cast<int>(AchievementOverlayPosition::MaxCount) - 1);
+    dispatch_async(ARMSX2RetroAchievementsQueue(), ^{
+        ARMSX2UpdateAchievementsSettings(^{
+            EmuConfig.Achievements.OverlayPosition = static_cast<AchievementOverlayPosition>(value);
+            if (!ARMSX2HasBaseSettings())
+                return;
+            Host::SetBaseIntSettingValue("Achievements", "OverlayPosition", value);
+            Host::CommitBaseSettingChanges();
+        });
+    });
+}
+
++ (void)setRetroAchievementsDuration:(nonnull NSString *)key seconds:(int)seconds {
+    const std::string name(key.UTF8String ?: "");
+    const u32 value = static_cast<u32>(std::clamp(seconds,
+        static_cast<int>(Pcsx2Config::AchievementsOptions::MINIMUM_NOTIFICATION_DURATION),
+        static_cast<int>(Pcsx2Config::AchievementsOptions::MAXIMUM_NOTIFICATION_DURATION)));
+    dispatch_async(ARMSX2RetroAchievementsQueue(), ^{
+        ARMSX2UpdateAchievementsSettings(^{
+            Pcsx2Config::AchievementsOptions& options = EmuConfig.Achievements;
+            if (name == "NotificationsDuration")
+                options.NotificationsDuration = value;
+            else if (name == "LeaderboardsDuration")
+                options.LeaderboardsDuration = value;
+            else
+                return;
+            if (!ARMSX2HasBaseSettings())
+                return;
+            Host::SetBaseIntSettingValue("Achievements", name.c_str(), static_cast<int>(value));
+            Host::CommitBaseSettingChanges();
+        });
+    });
+}
+
 + (void)loginRetroAchievementsWithUsername:(nonnull NSString *)username password:(nonnull NSString *)password completion:(nullable ARMSX2RetroAchievementsCompletion)completion {
     NSString* trimmedUsername = [username stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString* nativePassword = password ?: @"";
@@ -650,6 +695,11 @@ static NSDictionary<NSNumber*, NSArray<NSNumber*>*>* ARMSX2RAUserProgress()
 
             if (callback)
                 dispatch_async(dispatch_get_main_queue(), ^{ callback(result ? YES : NO, message); });
+
+            // The client now logs in with its new token. A game polls it only while it runs, so with none or a paused
+            // one nothing else would take the answer.
+            if (result)
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ Achievements::FlushPendingRequests(20.0f); });
         }
     });
 }

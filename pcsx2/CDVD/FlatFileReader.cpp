@@ -7,6 +7,7 @@
 #include "common/Console.h"
 #include "common/FileSystem.h"
 #include "common/Error.h"
+#include "common/ProgressCallback.h"
 
 #include <cerrno>
 #include <cstring>
@@ -29,7 +30,8 @@ bool FlatFileReader::Open2(std::string filename, Error* error)
 	const s64 filesize = FileSystem::FSize64(m_file);
 	if (filesize <= 0)
 	{
-		Error::SetStringView(error, "Failed to determine file size.");
+		Error::SetString(error, "Failed to determine file size.",
+			filesize == 0 ? Error::Type::EmptyFile : Error::Type::UnknownFileSize);
 		Close2();
 		return false;
 	}
@@ -40,17 +42,13 @@ bool FlatFileReader::Open2(std::string filename, Error* error)
 
 bool FlatFileReader::Precache2(ProgressCallback* progress, Error* error)
 {
-	if (!m_file || !CheckAvailableMemoryForPrecaching(m_file_size, error))
+	if (!m_file || !CDVDPrecache::CheckSize(m_file_size, error))
 		return false;
 
-	m_file_cache = std::make_unique_for_overwrite<u8[]>(m_file_size);
-	if (FileSystem::FSeek64(m_file, 0, SEEK_SET) != 0 ||
-		FileSystem::ReadFileWithProgress(
-			m_file, m_file_cache.get(), m_file_size, progress, error) != m_file_size)
-	{
-		m_file_cache.reset();
+	progress->SetProgressRange(100);
+	m_file_cache = CDVDPrecache::ReadFile(m_file, m_file_size, progress, 0, m_file_size, error);
+	if (!m_file_cache)
 		return false;
-	}
 
 	std::fclose(m_file);
 	m_file = nullptr;
@@ -110,5 +108,5 @@ void FlatFileReader::Close2()
 
 u32 FlatFileReader::GetBlockCount() const
 {
-	return static_cast<u32>(m_file_size / m_blocksize);
+	return static_cast<u32>((m_file_size - m_dataoffset) / m_blocksize);
 }

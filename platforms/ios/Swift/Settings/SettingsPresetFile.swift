@@ -32,13 +32,13 @@ enum SettingsPresetFileError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unreadableText:
-            return "The preset is not readable UTF-8 or ASCII text."
-        case .unsupportedVersion(let version):
-            return "This preset uses unsupported format version \(version)."
+            return "The file could not be read."
+        case .unsupportedVersion:
+            return "This preset was made with a newer version of the app."
         case .noSupportedSettings:
-            return "The file does not contain supported ARMSX2 preset settings."
-        case .invalidValue(let section, let key, let value):
-            return "Invalid value \"\(value)\" for [\(section)] \(key)."
+            return "This file has no ARMSX2 settings in it."
+        case .invalidValue:
+            return "The preset has a value that does not fit."
         }
     }
 }
@@ -161,6 +161,14 @@ fileprivate struct ParsedSettings {
                 aspectRatio = 3
             case "10:7", "4":
                 aspectRatio = 4
+            case "21:9", "5":
+                aspectRatio = 5
+            case "20:9", "6":
+                aspectRatio = 6
+            case "19.5:9", "7":
+                aspectRatio = 7
+            case "custom", "8":
+                aspectRatio = 8
             default:
                 throw SettingsPresetFileError.invalidValue(
                     section: "Graphics",

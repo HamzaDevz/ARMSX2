@@ -7,14 +7,15 @@ struct GraphicsQualitySettingsView: View {
     @State private var settings = SettingsStore.shared
     @State private var session = GameSession.shared
 
-    private static let order = [
-        "settings.graphics.renderer",
-        "settings.graphics.gs-multi-threading",
-        "settings.graphics.blending",
-        "settings.graphics.dithering",
-        "settings.graphics.mipmapping",
-        "settings.graphics.anisotropy",
-    ]
+    private var usesSoftware: Bool { settings.renderer == 13 }
+
+    private var order: [String] {
+        ["settings.graphics.renderer", "settings.graphics.gs-multi-threading"]
+            + (usesSoftware ? ["settings.graphics.sw-threads", "settings.graphics.sw-thread-height",
+                               "settings.graphics.sw-auto-flush"] : [])
+            + ["settings.graphics.blending", "settings.graphics.dithering", "settings.graphics.mipmapping",
+               "settings.graphics.anisotropy", "settings.graphics.texture-upscaling"]
+    }
 
     // Returning to the menu only pauses the VM, so a game can still be loaded
     // while this screen is open. Switching renderer then sends the next settings
@@ -32,7 +33,7 @@ struct GraphicsQualitySettingsView: View {
     }
 
     var body: some View {
-        SettingsForm(order: Self.order) {
+        SettingsForm(order: order) {
             SettingsGroup("Renderer", note: "Restart the game to apply.") {
                 SettingsPicker("Renderer", id: "settings.graphics.renderer", selection: $settings.renderer,
                                options: SettingsOptions.renderer, line: rendererLine, default: 17)
@@ -42,9 +43,16 @@ struct GraphicsQualitySettingsView: View {
                 }
                 SettingsPicker("GS Multi-threading", id: "settings.graphics.gs-multi-threading",
                                selection: $settings.gsSplitChoice, options: SettingsOptions.threadChoice,
-                               line: "Only works with the Software renderer.",
-                               info: "Lets the Software renderer draw on several CPU threads, which makes it much faster. Does nothing with Metal.",
+                               info: "Draws on a second CPU thread. Can be faster on iPads with M chips, slower on iPhones. Auto keeps it off.",
                                default: 0)
+                if usesSoftware {
+                    NumberRow(.swExtraThreads, value: $settings.swExtraThreads, settings: settings)
+                        .settingsRow("settings.graphics.sw-threads")
+                    NumberRow(.swExtraThreadsHeight, value: $settings.swExtraThreadsHeight, settings: settings)
+                        .settingsRow("settings.graphics.sw-thread-height")
+                    SettingsToggle("Software Auto Flush", id: "settings.graphics.sw-auto-flush",
+                                   isOn: $settings.swAutoFlush, default: true)
+                }
             }
 
             SettingsGroup("Quality") {
@@ -59,6 +67,12 @@ struct GraphicsQualitySettingsView: View {
                 SettingsPicker("Max Anisotropy", id: "settings.graphics.anisotropy",
                                selection: $settings.maxAnisotropy, options: SettingsOptions.maxAnisotropy,
                                line: "Sharper ground in the distance.", default: 0)
+                SettingsPicker("Texture Upscaling", id: "settings.graphics.texture-upscaling",
+                               selection: $settings.textureUpscale, options: SettingsOptions.textureUpscale,
+                               line: "Sharper textures, made on the CPU.", default: 0)
+                if settings.textureUpscale > 0 {
+                    SettingsNote("Uses more memory and CPU time. Not for older iPhones.", warning: true)
+                }
             }
         }
         .navigationTitle(settings.localized("Renderer and Quality"))

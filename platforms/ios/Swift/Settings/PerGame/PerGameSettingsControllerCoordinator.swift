@@ -76,6 +76,7 @@ final class PerGameSettingsControllerCoordinator {
     let layoutPresets = PadLayoutPresetStore.shared
     let skinLibrary = VPadSkinLibraryStore.shared
     var textureControllerTargets: [String] = []
+    var gamepadKindCount = ARMSX2Bridge.connectedGamepads().count
     var showResetAllConfirmation = false
     var showDiscardConfirmation = false
     var showFramePacingResetConfirmation = false
@@ -275,6 +276,7 @@ final class PerGameSettingsControllerCoordinator {
                 "per-game.cpu.ee-cycle-rate",
                 "per-game.cpu.ee-cycle-skip",
                 "per-game.cpu.vu1-thread",
+                "per-game.cpu.dynamic-pacing",
                 "per-game.cpu.ee-core",
                 "per-game.cpu.iop-recompiler",
                 "per-game.cpu.vu0-recompiler",
@@ -288,6 +290,7 @@ final class PerGameSettingsControllerCoordinator {
 
         case .gameController:
             return GamepadSettingsView.controllerTargetOrder(
+                controllers: gamepadKindCount,
                 leftInstantDeadzoneEnabled:
                     settings.controller.gameControllerLeftInstantDeadzoneEnabled,
                 rightInstantDeadzoneEnabled:
@@ -348,6 +351,7 @@ final class PerGameSettingsControllerCoordinator {
 
     private var graphicsRowOrder: [String] {
         var order = ["per-game.graphics.internal-resolution"]
+        if draft.showsCustomResolution { order.append("per-game.graphics.custom-resolution") }
         if settings.isMetalFXAvailable {
             order.append("per-game.graphics.spatial-upscaler")
         }
@@ -359,6 +363,10 @@ final class PerGameSettingsControllerCoordinator {
         if draft.usesMetalFX { order += sharpening }
         order += [
             "per-game.graphics.aspect-ratio",
+            "per-game.graphics.fmv-aspect-ratio",
+        ]
+        if draft.showsCustomAspectRatio { order.append("per-game.graphics.custom-aspect-ratio") }
+        order += [
             "per-game.graphics.texture-filtering",
             "per-game.graphics.fxaa",
         ]
@@ -391,12 +399,19 @@ final class PerGameSettingsControllerCoordinator {
             "per-game.graphics.disable-interlace-offset",
             "per-game.graphics.skip-duplicate-frames",
             "per-game.graphics.integer-scaling",
+            "per-game.graphics.display-filtering",
+            "per-game.graphics.vertical-stretch",
+            "per-game.graphics.crop-left",
+            "per-game.graphics.crop-top",
+            "per-game.graphics.crop-right",
+            "per-game.graphics.crop-bottom",
             "per-game.graphics.renderer",
             "per-game.graphics.gs-split",
             "per-game.graphics.blending-accuracy",
             "per-game.graphics.dithering",
             "per-game.graphics.hardware-mipmapping",
             "per-game.graphics.max-anisotropy",
+            "per-game.graphics.texture-upscaling",
             "per-game.graphics.trilinear-filtering",
             "per-game.graphics.half-pixel-offset",
             "per-game.graphics.round-sprite",
@@ -415,6 +430,7 @@ final class PerGameSettingsControllerCoordinator {
         order += [
             "per-game.graphics.accurate-alpha-test",
             "per-game.graphics.aa1",
+            "per-game.graphics.auto-flush",
             "per-game.graphics.texture-inside-rt",
             "per-game.graphics.cpu-clut-render",
             "per-game.graphics.gpu-target-clut",
